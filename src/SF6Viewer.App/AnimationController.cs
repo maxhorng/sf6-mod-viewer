@@ -74,7 +74,8 @@ public sealed class AnimationController
         _motlistIdx = index;
         _wantClip = clipName;
         var entry = _motlists[index];
-        _loading = Task.Run(() => MotlistFile.Read(vfs.ReadFile(entry.Path) ?? throw new FileNotFoundException(entry.Path)));
+        int ch = _character;
+        _loading = Task.Run(() => MotionCatalog.ReadFighterClips(vfs, ch, entry));
     }
 
     /// <summary>For --snapshot: load the first motion list whose label contains <paramref name="label"/> and stop on a frame.</summary>

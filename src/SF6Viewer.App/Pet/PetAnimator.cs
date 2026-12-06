@@ -87,6 +87,7 @@ public sealed partial class PetAnimator
     }
 
     private readonly GameFileSystem _vfs;
+    private readonly int _character;
     private List<MotlistEntry> _lists = [];
     private readonly Dictionary<string, List<MotionClip>> _byList = [];
 
@@ -103,7 +104,7 @@ public sealed partial class PetAnimator
         lock (_byList) if (_byList.TryGetValue(e.Label, out var known)) return known;
         try
         {
-            var clips = MotlistFile.Read(_vfs.ReadFile(e.Path) ?? []);
+            var clips = MotionCatalog.ReadFighterClips(_vfs, _character, e);   // no cats, horses or props
             lock (_source) foreach (var c in clips) _source[c] = e.Label;
             lock (_byList) _byList[e.Label] = clips;
             return clips;
@@ -131,6 +132,7 @@ public sealed partial class PetAnimator
     public PetAnimator(GameFileSystem vfs, int character)
     {
         _vfs = vfs;
+        _character = character;
         _loading = Task.Run(() => Load(vfs, character));
     }
 

@@ -132,12 +132,13 @@ if (cli.Length >= 5 && cli[0] == "--export")
     using var vfs = SF6Viewer.Formats.Vfs.GameFileSystem.Open(root, SF6Viewer.Formats.Pak.PakKeys.TryLoad(Path.Combine(AppContext.BaseDirectory, "pak_keys.json")));
     if (Environment.GetEnvironmentVariable("SF6_OVERLAY") is { } ovl) vfs.SetOverlay(ovl.Split(';'));
     int ch = int.Parse(cli[1]), co = int.Parse(cli[2]), col = int.Parse(cli[3]);
-    var edits = SF6Viewer.App.Rendering.MaterialEditStore.Load(true).For(SF6Viewer.App.Rendering.MaterialEditStore.CostumeKey(ch, co));
+    var store = SF6Viewer.App.Rendering.MaterialEditStore.Load(true);
+    var edits = store.For(SF6Viewer.App.Rendering.MaterialEditStore.CostumeKey(ch, co));
     var sw = System.Diagnostics.Stopwatch.StartNew();
     var res = SF6Viewer.App.Editing.RecolorExporter.Run(new(vfs, ch, co, col > 0 ? SF6Viewer.Formats.Rsz.CostumeColorPreset.PresetPath(ch, co, col) : null, edits,
         cli[4], cli.Length > 5 ? cli[5] : "Test Recolor", "tester", "", null, Environment.GetEnvironmentVariable("SF6_EXPORT_ONLY_RECOLOR") is null,
         Environment.GetEnvironmentVariable("SF6_EXPORT_FORMAT") switch { "pak" => SF6Viewer.App.Editing.ExportFormat.Pak, "folder" => SF6Viewer.App.Editing.ExportFormat.Folder, _ => SF6Viewer.App.Editing.ExportFormat.Auto },
-        Environment.GetEnvironmentVariable("SF6_EXPORT_SLOT") is { } slot ? int.Parse(slot) : null), s => Console.WriteLine($"[{sw.Elapsed.TotalSeconds:F1}s] {s}"));
+        Environment.GetEnvironmentVariable("SF6_EXPORT_SLOT") is { } slot ? int.Parse(slot) : null, store.AllPresetColors(ch, co)), s => Console.WriteLine($"[{sw.Elapsed.TotalSeconds:F1}s] {s}"));
     Console.WriteLine(res.Ok ? $"OK {res.ModFolder}" : "FAILED");
     return;
 }

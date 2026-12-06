@@ -38,4 +38,49 @@ public static class MotionCatalog
         return list.OrderBy(e => e.Label.StartsWith("basic/idle") ? 0 : e.Label.StartsWith("etc/") ? 1 : e.Label.StartsWith("basic/") ? 2 : 3)
                    .ThenBy(e => e.Label, StringComparer.Ordinal).ToList();
     }
+
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<GameFileSystem, Dictionary<int, HashSet<uint>?>> BodyCache = new();
+
+    /// <summary>The bones the fighter's own motions move: every bone of its idle motion list (null when it has none)</summary>
+    public static HashSet<uint>? BodyBones(GameFileSystem vfs, int character)
+    {
+        var cache = BodyCache.GetOrCreateValue(vfs);
+        lock (cache)
+        {
+            if (cache.TryGetValue(character, out var known)) return known;
+            HashSet<uint>? bones = null;
+            if (Find(vfs, character).FirstOrDefault(e => e.Label.StartsWith("basic/idle")) is { } idle)
+            {
+                try
+                {
+                    bones = MotlistFile.Read(vfs.ReadFile(idle.Path) ?? []).SelectMany(c => c.Bones).Select(b => b.BoneHash).ToHashSet();
+                    if (bones.Count == 0) bones = null;
+                }
+                catch { bones = null; }
+            }
+            return cache[character] = bones;
+        }
+    }
+
+    /// <summary>
+    /// Whether a clip moves the fighter, not something else in the same motion list: a pet, a mount, a fairy, a prop
+    /// (Cammy's cat "DEM_WIN_02_cat", a horse, a pen, a bomb...). Those animate a handful of bones, or bones the fighter
+    /// doesn't have, and played on the fighter they make it twitch or stand still. Partial body layers (the hand poses)
+    /// use only the fighter's bones and stay.
+    /// </summary>
+    public static bool IsFighterClip(MotionClip clip, HashSet<uint>? body)
+    {
+        if (body is null) return true;
+        if (clip.Bones.Count < 10) return false;
+        int hits = clip.Bones.Count(b => body.Contains(b.BoneHash));
+        return hits == clip.Bones.Count || hits * 2 >= body.Count;
+    }
+
+    /// <summary>The fighter's own clips of a motion list (see <see cref="IsFighterClip"/>)</summary>
+    public static List<MotionClip> ReadFighterClips(GameFileSystem vfs, int character, MotlistEntry entry)
+    {
+        var clips = MotlistFile.Read(vfs.ReadFile(entry.Path) ?? throw new FileNotFoundException(entry.Path));
+        var body = BodyBones(vfs, character);
+        return clips.Where(c => IsFighterClip(c, body)).ToList();
+    }
 }

@@ -27,6 +27,13 @@ public sealed class CostumeColorPreset
     });
 
     private readonly Dictionary<(int partType, string material), ColorSlot[]> _byPart = [];
+
+    /// <summary>A material the preset colors: its part kind (MaterialData.Type), name and 8 color slots, in file order</summary>
+    public sealed record Cluster(int PartType, string Material, ColorSlot[] Slots);
+    public List<Cluster> Clusters { get; } = [];
+
+    /// <summary>Key of one color slot of a material, as <see cref="Patch"/> takes them</summary>
+    public static string SlotKey(int partType, string material, int slot) => $"{partType}|{material}|{slot}";
     private readonly Dictionary<string, ColorSlot[]> _byName = new(StringComparer.Ordinal);
 
     public static string PresetPath(int character, int costume, int preset) =>
@@ -74,11 +81,46 @@ public sealed class CostumeColorPreset
                     slots[i] = new ColorSlot(color, weight, enabled && weight > 0, zeroRate);
                 }
                 preset._byPart[(type, name)] = slots;
+                preset.Clusters.Add(new Cluster(type, name, slots));
                 preset._byName.TryAdd(name, slots);
             }
         }
         return preset;
     }
+
+    /// <summary>
+    /// The preset file with new colors (sRGB 0..1) for some slots (keys from <see cref="SlotKey"/>). Each changed slot is also
+    /// enabled: a disabled slot's color only shows where the material has no color of its own. Everything else stays byte for byte.
+    /// </summary>
+    public static byte[] Patch(byte[] data, IReadOnlyDictionary<string, Vector3> colors)
+    {
+        var outData = (byte[])data.Clone();
+        if (colors.Count == 0) return outData;
+        var rsz = RszFile.ReadUser(data, Schema.Value);
+        var root = rsz[rsz.Roots[0]];
+        foreach (int partIdx in root.Get<List<object?>>("Parts").Cast<int>())
+        {
+            var part = rsz[partIdx];
+            int type = part.Get<int>("Type");
+            foreach (int clusterIdx in part.Get<List<object?>>("Clusters").Cast<int>())
+            {
+                var cluster = rsz[clusterIdx];
+                var name = cluster.Get<string>("Name");
+                var list = cluster.Get<List<object?>>("CustomizeColors").Cast<int>().ToList();
+                for (int i = 0; i < Math.Min(SlotCount, list.Count); i++)
+                {
+                    if (list[i] == 0 || !colors.TryGetValue(SlotKey(type, name, i), out var c)) continue;
+                    var cc = rsz[list[i]];
+                    if (!cc.Offsets.TryGetValue("Color", out int at)) continue;
+                    outData[at] = ToByte(c.X); outData[at + 1] = ToByte(c.Y); outData[at + 2] = ToByte(c.Z);
+                    if (cc.Offsets.TryGetValue("Enable", out int en)) outData[en] = 1;
+                }
+            }
+        }
+        return outData;
+    }
+
+    private static byte ToByte(float v) => (byte)Math.Clamp(MathF.Round(v * 255), 0, 255);
 
     /// <summary>Material (cluster) names the preset colors for a part number; empty when it has none for that part.</summary>
     public IReadOnlyCollection<string> MaterialsFor(int partNumber)

@@ -106,6 +106,7 @@ public sealed partial class ViewerApp
         ImGui.PopTextWrapPos();
         int n = _model.Edits?.Count(e => e.Value.Enabled && e.Key != MaterialEditStore.SkinKey) ?? 0;
         bool skinOn = _model.Edits?.TryGetValue(MaterialEditStore.SkinKey, out var sk) == true && sk.Enabled;
+        n += _edits.AllPresetColors(_settings.LastCharacter, _settings.LastCostume).Sum(kv => kv.Value.Count);
         ImGui.TextUnformatted(Loc.F("{0} recolored materials on this costume", n));
         if (skinOn) ImGui.TextUnformatted(Loc.T("Skin shine / sweat: changed"));
 
@@ -220,7 +221,8 @@ public sealed partial class ViewerApp
         var edits = _model.Edits.ToDictionary(kv => kv.Key, kv => kv.Value.Clone());
         var preset = _settings.LastColor >= 0 ? CostumeColorPreset.PresetPath(_settings.LastCharacter, _settings.LastCostume, _settings.LastColor) : null;
         var req = new ExportRequest(_vfs, _settings.LastCharacter, _settings.LastCostume, preset, edits, _exportDir, _modName.Trim(),
-            _modAuthor.Trim(), _modDesc.Trim(), screenshot, _includeImported, (ExportFormat)_exportFormat, _exportSlot >= 0 ? _exportSlot : null);
+            _modAuthor.Trim(), _modDesc.Trim(), screenshot, _includeImported, (ExportFormat)_exportFormat, _exportSlot >= 0 ? _exportSlot : null,
+            _edits.AllPresetColors(_settings.LastCharacter, _settings.LastCostume));
         lock (_exportLog) _exportLog.Clear();
         _lastExport = null;
         _edits.SaveIfChanged(force: true);

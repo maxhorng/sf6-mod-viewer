@@ -76,7 +76,7 @@ public sealed class MaterialEdit
 /// <summary>Material edits for every costume: "esf009_001" → ("00 Head|esf_Hair00" → edit). Saved as color_edits.json.</summary>
 public sealed class MaterialEditStore
 {
-    private static string FilePath => Path.Combine(AppContext.BaseDirectory, "color_edits.json");
+    private static string FilePath => Environment.GetEnvironmentVariable("SF6_EDITS_FILE") ?? Path.Combine(AppContext.BaseDirectory, "color_edits.json");   // env: tests
     private Dictionary<string, Dictionary<string, MaterialEdit>> _all = [];
     private bool _dirty;
     private DateTime _lastSave;
@@ -96,6 +96,27 @@ public sealed class MaterialEditStore
 
     public static string CostumeKey(int character, int costume) => $"esf{character:000}_{costume:000}";
     public static string MaterialKey(string partLabel, string material) => $"{partLabel}|{material}";
+    /// <summary>The edits of one color number of a costume: its color preset's slots ("type|material|slot" → R, G, B),
+    /// written into that color's cmd_NNN.user.2 on export. Other color numbers keep their own colors.</summary>
+    public static string PresetKey(int character, int costume, int color) => $"esf{character:000}_{costume:000}_cmd_{color:000}";
+
+    /// <summary>The new slot colors (sRGB) of one color number, as <see cref="SF6Viewer.Formats.Rsz.CostumeColorPreset.Patch"/> takes them</summary>
+    public Dictionary<string, Vector3> PresetColors(int character, int costume, int color) =>
+        _all.TryGetValue(PresetKey(character, costume, color), out var d)
+            ? d.Where(kv => kv.Value.Enabled).ToDictionary(kv => kv.Key, kv => kv.Value.Srgb)
+            : [];
+
+    /// <summary>Every color number of a costume that has slot edits</summary>
+    public Dictionary<int, Dictionary<string, Vector3>> AllPresetColors(int character, int costume)
+    {
+        var result = new Dictionary<int, Dictionary<string, Vector3>>();
+        string prefix = $"esf{character:000}_{costume:000}_cmd_";
+        foreach (var key in _all.Keys)
+            if (key.StartsWith(prefix, StringComparison.Ordinal) && int.TryParse(key[prefix.Length..], out int n)
+                && PresetColors(character, costume, n) is { Count: > 0 } c)
+                result[n] = c;
+        return result;
+    }
     /// <summary>The entry of a costume's edits that holds the skin shine and sweat (not a material)</summary>
     public const string SkinKey = "*skin";
 

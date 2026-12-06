@@ -217,7 +217,9 @@ public sealed partial class ViewerApp : IDisposable
             ? $"{Loc.FighterEnglish(_settings.LastCharacter)} (esf{_settings.LastCharacter:000}) costume {_settings.LastCostume:000} color {_settings.LastColor}"
             : parts[0].MeshPath);
         _guardFrames = 0;
-        _loading = Task.Run(() => ModelLoader.Load(vfs, parts, gpuKeys, presetPath));
+        var presetColors = presetPath is not null && _source == Source.Costume
+            ? _edits.PresetColors(_settings.LastCharacter, _settings.LastCostume, _settings.LastColor) : null;
+        _loading = Task.Run(() => ModelLoader.Load(vfs, parts, gpuKeys, presetPath, presetColors: presetColors));
         _settings.Save();
     }
 
@@ -846,6 +848,7 @@ public sealed partial class ViewerApp : IDisposable
         if (ImGui.Button(Loc.T("Reset all") + "##resetall", new Vector2(-1, 0))) { edits.Clear(); _edits.MarkChanged(); }
 
         DrawSkinEdit(edits);
+        DrawColorSlots(edits);
 
         // Materials by part. Hovering a row lights the material up in blue on the model.
         string? hover = null;
@@ -902,7 +905,109 @@ public sealed partial class ViewerApp : IDisposable
                 ImGui.PopID();
             }
         }
-        _model.Highlight = hover;
+        _model.Highlight = hover ?? _slotHover;
+    }
+
+    // Per color number: the color preset's slots (cmd_NNN.user.2), the colors the game lets each color number change
+    private string? _slotHover;
+    private (int ch, int co, int color, CostumeColorPreset? preset) _slotView = (-1, -1, -1, null);
+
+    private CostumeColorPreset? CurrentPreset()
+    {
+        var (ch, co, color) = (_settings.LastCharacter, _settings.LastCostume, _settings.LastColor);
+        if (_slotView.ch == ch && _slotView.co == co && _slotView.color == color) return _slotView.preset;
+        CostumeColorPreset? p = null;
+        try { if (color >= 0 && _vfs?.ReadFile(CostumeColorPreset.PresetPath(ch, co, color)) is { } b) p = CostumeColorPreset.Read(b); } catch (Exception) { }
+        _slotView = (ch, co, color, p);
+        return p;
+    }
+
+    private static string PartKindName(int type) => type switch { 0 => "Body", 1 => "Head", 2 => "Hair", _ => "?" };
+
+    private void DrawColorSlots(Dictionary<string, MaterialEdit> edits)
+    {
+        _slotHover = null;
+        if (_settings.LastColor < 0 || CurrentPreset() is not { } preset) return;
+        int ch = _settings.LastCharacter, co = _settings.LastCostume, color = _settings.LastColor;
+        var slotEdits = _edits.For(MaterialEditStore.PresetKey(ch, co, color));
+        var clusters = preset.Clusters.Where(c => c.Slots.Any(x => x.Enabled)).ToList();
+        if (clusters.Count == 0) return;
+        ImGui.SetNextItemOpen(slotEdits.Count > 0, ImGuiCond.Once);
+        if (!ImGui.CollapsingHeader(Loc.F("Color {0} only", color) + $" ({slotEdits.Count(kv => kv.Value.Enabled)})##slots")) return;
+        ImGui.PushTextWrapPos(0);
+        ImGui.TextColored(Theme.TextDim, Loc.F("The colors color number {0} gives each part. Changes here apply to color {0} only (other color numbers keep theirs) and are exported into that color's preset. Pick another color number in the Character tab to edit it.", color));
+        ImGui.PopTextWrapPos();
+        if (slotEdits.Count > 0 && ImGui.Button(Loc.F("Reset color {0}", color) + "##slotreset", new Vector2(-1, 0)))
+        {
+            slotEdits.Clear();
+            _edits.MarkChanged();
+            LoadCostume(ch, co, frame: false);
+            return;
+        }
+
+        string? hover = null;
+        bool reload = false;
+        foreach (var cl in clusters)
+        {
+            // The part this cluster colors, for hover highlight, the texture recolor check and the live preview
+            var part = _model.Parts.FirstOrDefault(p => int.TryParse(p.Label[..2], out int pn) && CostumeColorPreset.PartTypeFor(pn) == cl.PartType);
+            string matKey = part is null ? "" : MaterialEditStore.MaterialKey(part.Label, cl.Material);
+            bool baked = edits.TryGetValue(matKey, out var me) && me.Enabled && me.ChangesColor && me.Mode != EditMode.Tint;
+            ImGui.PushID($"{cl.PartType}|{cl.Material}");
+            for (int i = 0; i < CostumeColorPreset.SlotCount; i++)
+            {
+                if (!cl.Slots[i].Enabled) continue;   // unused slots (and disabled leftovers) color nothing
+                string key = CostumeColorPreset.SlotKey(cl.PartType, cl.Material, i);
+                slotEdits.TryGetValue(key, out var se);
+                var old = se is { Enabled: true } ? se.Srgb : cl.Slots[i].Color;
+                var c = old;
+                ImGui.BeginDisabled(baked);
+                if (ImGui.ColorEdit3($"##s{i}", ref c, ImGuiColorEditFlags.NoInputs | ImGuiColorEditFlags.NoLabel))
+                {
+                    slotEdits[key] = se ??= new MaterialEdit();
+                    se.Srgb = c; se.Enabled = true;
+                    _edits.MarkChanged();
+                    LiveSlot(preset, cl, i, old, c);
+                }
+                if (ImGui.IsItemDeactivatedAfterEdit()) reload = true;
+                ImGui.EndDisabled();
+                if (ImGui.IsItemHovered()) hover = matKey;
+                ImGui.SameLine();
+            }
+            string name = $"{Loc.T(PartKindName(cl.PartType))}: {cl.Material}";
+            if (baked) name += " " + Loc.T("(recolored above: same in every color)");
+            ImGui.TextUnformatted(name);
+            if (ImGui.IsItemHovered()) hover = matKey;
+            if (slotEdits.Keys.Any(k => k.StartsWith($"{cl.PartType}|{cl.Material}|", StringComparison.Ordinal)))
+            {
+                ImGui.SameLine();
+                if (ImGui.SmallButton(Loc.T("Reset") + "##r"))
+                {
+                    foreach (var k in slotEdits.Keys.Where(k => k.StartsWith($"{cl.PartType}|{cl.Material}|", StringComparison.Ordinal)).ToList()) slotEdits.Remove(k);
+                    _edits.MarkChanged();
+                    reload = true;
+                }
+            }
+            ImGui.PopID();
+        }
+        _slotHover = hover;
+        if (reload) { _edits.SaveIfChanged(force: true); LoadCostume(ch, co, frame: false); }
+    }
+
+    /// <summary>Shows a slot's new color right away (the reload after the edit then applies it exactly as the game does)</summary>
+    private void LiveSlot(CostumeColorPreset preset, CostumeColorPreset.Cluster cl, int slot, Vector3 oldSrgb, Vector3 newSrgb)
+    {
+        var oldLin = ModelLoader.ToLinear(oldSrgb);
+        foreach (var part in _model.Parts)
+        {
+            if (!int.TryParse(part.Label[..2], out int pn) || CostumeColorPreset.PartTypeFor(pn) != cl.PartType) continue;
+            foreach (var (_, _, mat, _) in part.Draws)
+            {
+                if (mat.Tint is not { } t || !ReferenceEquals(preset.Find(pn, mat.Name), cl.Slots)) continue;
+                if (t[slot].W > 0 && Vector3.Distance(new Vector3(t[slot].X, t[slot].Y, t[slot].Z), oldLin) < 0.02f)
+                    t[slot] = new Vector4(ModelLoader.ToLinear(newSrgb), t[slot].W);
+            }
+        }
     }
 
     /// <summary>Material names that are skin even where the shader doesn't say so (arms, legs, nails)</summary>

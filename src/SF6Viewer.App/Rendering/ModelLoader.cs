@@ -149,7 +149,7 @@ public static class ModelLoader
         return c;
     }
 
-    private static Vector3 ToLinear(Vector3 c)
+    internal static Vector3 ToLinear(Vector3 c)
     {
         static float L(float v) => v <= 0.04045f ? v / 12.92f : MathF.Pow((v + 0.055f) / 1.055f, 2.4f);
         return new Vector3(L(c.X), L(c.Y), L(c.Z));
@@ -160,7 +160,9 @@ public static class ModelLoader
 
     /// <param name="presetPath">Color preset (cmd_NNN.user.2) path, or null for no tint</param>
     /// <param name="readTextures">false: materials and meshes only (the mod exporter reads the textures it needs itself)</param>
-    public static CpuModel Load(GameFileSystem vfs, IReadOnlyList<CostumePart> parts, IReadOnlySet<string> gpuTextureKeys, string? presetPath = null, bool readTextures = true)
+    /// <param name="presetColors">New colors for some of the preset's slots (the Recolor tab's per-color edits), or null</param>
+    public static CpuModel Load(GameFileSystem vfs, IReadOnlyList<CostumePart> parts, IReadOnlySet<string> gpuTextureKeys, string? presetPath = null, bool readTextures = true,
+                                IReadOnlyDictionary<string, Vector3>? presetColors = null)
     {
         var model = new CpuModel();
         var texturesToRead = new ConcurrentDictionary<string, FileLocation>();
@@ -170,7 +172,8 @@ public static class ModelLoader
         {
             try
             {
-                if (vfs.ReadFile(presetPath) is { } bytes) preset = CostumeColorPreset.Read(bytes);
+                if (vfs.ReadFile(presetPath) is { } bytes)
+                    preset = CostumeColorPreset.Read(presetColors is { Count: > 0 } ? CostumeColorPreset.Patch(bytes, presetColors) : bytes);
                 else model.Warnings.Add("Color preset not found: " + Path.GetFileName(presetPath));
             }
             catch (Exception ex) { model.Warnings.Add($"Color preset: {ex.Message}"); }

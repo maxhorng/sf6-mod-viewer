@@ -12,7 +12,7 @@ namespace SF6Viewer.App.Editing;
 public sealed record ExportRequest(
     GameFileSystem Vfs, int Character, int Costume, string? PresetPath, IReadOnlyDictionary<string, MaterialEdit> Edits,
     string OutputFolder, string ModName, string Author, string Description, byte[]? ScreenshotPng, bool IncludeModFiles, ExportFormat Format = ExportFormat.Auto,
-    int? TargetCostume = null);
+    int? TargetCostume = null, IReadOnlyDictionary<int, Dictionary<string, Vector3>>? PresetColors = null);
 
 /// <summary>Folder = loose files for Fluffy; Pak = one .pak (Fluffy installs it as the newest patch pak, so it wins over
 /// pak-installed mods); Auto = a pak when the costume comes from a pak mod, otherwise a folder</summary>
@@ -134,7 +134,7 @@ public static class RecolorExporter
             // Skin shine / sweat: the Roughness and Sweat_Rate of every skin material (body and face shaders; not hair)
             var skin = r.Edits.TryGetValue(MaterialEditStore.SkinKey, out var se) && se.Enabled ? se : null;
             List<CpuPart> skinParts = skin is null ? [] : model.Parts.Where(p => mdfs.ContainsKey(p) && p.Materials.Any(m => m.Skin)).ToList();
-            if (edited.Count == 0 && skinParts.Count == 0 && seeThrough.Count == 0 && r.TargetCostume is null) { Log(Loc("Nothing to export: no recolored material (Recolor tab).")); return new(false, null, null, log); }
+            if (edited.Count == 0 && skinParts.Count == 0 && seeThrough.Count == 0 && r.TargetCostume is null && (r.PresetColors is null || r.PresetColors.Count == 0)) { Log(Loc("Nothing to export: no recolored material (Recolor tab).")); return new(false, null, null, log); }
 
             var replace = new Dictionary<string, string>(relocated, StringComparer.OrdinalIgnoreCase);
             string NewPath(string old)
@@ -340,6 +340,18 @@ public static class RecolorExporter
             }
             if (r.PresetPath is not null && edited.Any(e => e.Edit.ChangesColor))
                 Log(Loc("The colors are baked from the color preset shown now; in game, every color number shows them on the recolored parts."));
+
+            // 3a. Per color number edits: that color's preset (cmd_NNN.user.2) with the new slot colors
+            foreach (var (color, colors) in r.PresetColors ?? new Dictionary<int, Dictionary<string, Vector3>>())
+            {
+                var path = SF6Viewer.Formats.Rsz.CostumeColorPreset.PresetPath(r.Character, r.Costume, color);
+                var file = Path.Combine(modDir, path.Replace('/', Path.DirectorySeparatorChar));
+                byte[]? src = File.Exists(file) ? File.ReadAllBytes(file) : vfs.ReadFile(path);
+                if (src is null || colors.Count == 0) continue;
+                Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+                File.WriteAllBytes(file, SF6Viewer.Formats.Rsz.CostumeColorPreset.Patch(src, colors));
+                Log(string.Format(Loc("Color {0}: {1} color slots changed (only this color number)"), color, colors.Count));
+            }
 
             // 3b. Another costume slot: everything moves to that slot's paths
             if (r.TargetCostume is int target) MoveToSlot(vfs, r.Character, r.Costume, target, parts, modDir, Log);
@@ -591,11 +603,14 @@ public static class RecolorExporter
         }
         string srcDir = $"esf{ch:000}/{source:000}/", dstDir = $"esf{ch:000}/{target:000}/";
         string srcName = $"esf{ch:000}_{source:000}_", dstName = $"esf{ch:000}_{target:000}_";
-        void Retarget(byte[] d)
-        {
-            ReplaceUtf16(d, srcDir, dstDir);
-            ReplaceUtf16(d, srcName, dstName);
-        }
+        // Files in the costume's folder are copied to the target's, so their paths change. A path outside it that only has
+        // the costume in its name (the wind chain "weather/wind/mode/003/esf003_004_02_..._body.chain") is the game's own
+        // file made for the source costume's meshes: it stays. Renamed, it pointed at a file the game doesn't have (or at
+        // the target costume's, made for other meshes), and the game stopped loading the fighter.
+        string Map(string s) =>
+            s.Contains('/') && !s.Contains("/" + srcDir, StringComparison.OrdinalIgnoreCase) ? s
+                : s.Replace(srcDir, dstDir, StringComparison.OrdinalIgnoreCase).Replace(srcName, dstName, StringComparison.OrdinalIgnoreCase);
+        void Retarget(byte[] d) => MapUtf16(d, Map);
 
         // Parts borrowed from another costume (000's head or hair) were written at the target slot's own paths: the scene
         // loads them from there, so a material the export patched for this costume only is the one used
@@ -616,7 +631,15 @@ public static class RecolorExporter
         while (queue.Count > 0)
         {
             var res = queue.Dequeue().TrimStart('@');
-            if (!res.Contains("/" + srcDir, StringComparison.OrdinalIgnoreCase) || !seen.Add(res)) continue;
+            if (!res.Contains("/" + srcDir, StringComparison.OrdinalIgnoreCase))
+            {
+                // A file the game doesn't have stops it loading the fighter (an earlier slot export renamed it)
+                if (res.Contains('/') && seen.Add(res) && ResourceVersions.TryGetValue(Path.GetExtension(res), out var v0)
+                    && !vfs.Exists($"natives/stm/{res}.{v0}".ToLowerInvariant()))
+                    log(string.Format(Loc("Warning: the costume uses {0}, which the game doesn't have; the game may not load it"), Path.GetFileName(res)));
+                continue;
+            }
+            if (!seen.Add(res)) continue;
             var ext = Path.GetExtension(res);
             if (!ResourceVersions.TryGetValue(ext, out var ver)) continue;   // meshes, materials and textures: steps 2 and 4
             string from = $"natives/stm/{res}.{ver}".ToLowerInvariant();
@@ -637,6 +660,24 @@ public static class RecolorExporter
             log(string.Format(Loc("Note: another installed mod also changes {0}; turn it off in Fluffy or the two will conflict."), Path.GetFileName(dstScene)));
         log(string.Format(Loc("Costume scene and physics: {0} files (head, hair, cloth and joint physics of {1:000})."), written, source));
         return written;
+    }
+
+    /// <summary>Rewrites each UTF-16 ASCII string of <paramref name="d"/> in place with <paramref name="map"/> (same length only)</summary>
+    private static void MapUtf16(byte[] d, Func<string, string> map)
+    {
+        var sb = new System.Text.StringBuilder();
+        for (int i = 0; i + 1 < d.Length;)
+        {
+            int j = i;
+            sb.Clear();
+            while (j + 1 < d.Length && d[j] >= 0x20 && d[j] < 0x7F && d[j + 1] == 0) { sb.Append((char)d[j]); j += 2; }
+            if (sb.Length < 5) { i++; continue; }
+            var s = sb.ToString();
+            var r = map(s);
+            if (r.Length == s.Length && r != s)
+                for (int k = 0; k < r.Length; k++) d[i + 2 * k] = (byte)r[k];
+            i = j;
+        }
     }
 
     /// <summary>UTF-16 ASCII strings in a binary file (paths in RSZ data)</summary>

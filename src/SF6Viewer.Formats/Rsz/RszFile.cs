@@ -12,6 +12,8 @@ public sealed class RszInstance(RszType type)
 {
     public RszType Type { get; } = type;
     public Dictionary<string, object?> Values { get; } = [];
+    /// <summary>Byte offset in the file of each single (non-array, non-string) field, for patching values in place</summary>
+    public Dictionary<string, int> Offsets { get; } = [];
     public T Get<T>(string field) => (T)Values[field]!;
 }
 
@@ -69,12 +71,13 @@ public sealed class RszFile
                     int n = BinaryPrimitives.ReadInt32LittleEndian(s[pos..]);
                     pos += 4;
                     var list = new List<object?>(n);
-                    for (int k = 0; k < n; k++) list.Add(ReadValue(s, ref pos, f));
+                    for (int k = 0; k < n; k++) list.Add(ReadValue(s, ref pos, f, out _));
                     inst.Values[f.Name] = list;
                 }
                 else
                 {
-                    inst.Values[f.Name] = ReadValue(s, ref pos, f);
+                    inst.Values[f.Name] = ReadValue(s, ref pos, f, out int at);
+                    if (at >= 0) inst.Offsets[f.Name] = at;
                 }
             }
             file.Instances.Add(inst);
@@ -82,8 +85,9 @@ public sealed class RszFile
         return file;
     }
 
-    private static object? ReadValue(ReadOnlySpan<byte> s, ref int pos, RszField f)
+    private static object? ReadValue(ReadOnlySpan<byte> s, ref int pos, RszField f, out int at)
     {
+        at = -1;
         if (f.Type is "String" or "Resource")
         {
             pos = Align(pos, 4);
@@ -94,6 +98,7 @@ public sealed class RszFile
         }
 
         pos = Align(pos, Math.Max(1, f.Align));
+        at = pos;
         var raw = s.Slice(pos, f.Size);
         pos += f.Size;
         return f.Type switch

@@ -20,6 +20,7 @@ A standalone 3D viewer for Street Fighter 6 costumes and mods. It reads the game
   - Drag to move it, right-drag to turn it, wheel to resize it.
 - **Recolor tab:** try new colors on any material (black, gold, metal, gloss...), preview only. Colors are remembered per costume and the desktop pet uses them too.
 - **Mod color editor** (separate window, from the Recolor tab): import a mod .zip or folder without installing it (or use a vanilla costume), recolor it (new color, tint or hue shift), set the skin's shine and sweat (body and face, not hair), make parts see-through or hide them (opacity), and export a mod for Fluffy Mod Manager, for the same costume slot or another one (a slot swap).
+- **Per color number**: the Recolor tab's "Color N only" section changes the colors the game gives each part for one color number (its color preset); the other color numbers keep theirs. Exported into that color's preset file. Texture recolors still show in every color.
 - **Strict mode:** like the game, show no model when a file is broken or missing, and list why. Useful to find which mod breaks a character.
 - **F5 reload:** after you install or edit a mod, only the changed files are re-read.
 - **UI language:** English and Traditional Chinese.
