@@ -8,7 +8,8 @@ namespace SF6Viewer.Formats.Rsz;
 /// <param name="Enabled">The slot's Enable flag. The game still shows a disabled slot's color (C. Viper's eyebrows and hairline,
 /// Terry's cap), but with lower priority: the material's own color wins over it, and a disabled body skin takes the head's.</param>
 /// <param name="ZeroRate">The slot's BlendRate is 0 (full weight on hair, off elsewhere: see ModelLoader.ZeroRateOff)</param>
-public readonly record struct ColorSlot(Vector3 Color, float Weight, bool Enabled = true, bool ZeroRate = false);
+/// <param name="ExplicitRate">Option.BlendRate was enabled with a positive value (overrides the mdf2's own BlendRate)</param>
+public readonly record struct ColorSlot(Vector3 Color, float Weight, bool Enabled = true, bool ZeroRate = false, bool ExplicitRate = false);
 
 /// <summary>
 /// SF6 costume color preset (the in-game Color 1-10): esf{CCC}/{SSS}/esf{CCC}_{SSS}_cmd_{NNN}.user.2
@@ -72,13 +73,13 @@ public sealed class CostumeColorPreset
                     int option = cc.Get<int>("Option");
                     // BlendRate 0 does not mean "no color": Manon 003 color 1's back hair and braid are enabled pink slots
                     // with BlendRate 0 and show pink in game. Kept at full weight and flagged; non-hair materials turn it off.
-                    bool zeroRate = false;
+                    bool zeroRate = false, explicitRate = false;
                     if (weight > 0 && option > 0 && rsz[option].Get<int>("BlendRate") is int br && br > 0 && rsz[br].Get<bool>("Enable"))
                     {
                         float rate = rsz[br].Get<float>("_Value");
-                        if (rate > 0) weight = rate; else zeroRate = true;
+                        if (rate > 0) { weight = rate; explicitRate = true; } else zeroRate = true;
                     }
-                    slots[i] = new ColorSlot(color, weight, enabled && weight > 0, zeroRate);
+                    slots[i] = new ColorSlot(color, weight, enabled && weight > 0, zeroRate, explicitRate);
                 }
                 preset._byPart[(type, name)] = slots;
                 preset.Clusters.Add(new Cluster(type, name, slots));

@@ -360,6 +360,10 @@ public sealed partial class Skeleton
         var armBones = armSegs.Select(s => s.bone).ToHashSet();
         foreach (var nm in new[] { "L_Shoulder", "R_Shoulder", "L_Hand", "R_Hand" })
             if (_byName.TryGetValue(nm, out int ab)) armBones.Add(ab);
+        var legSegs = segs.Where(s => s.region is BodyRegion.LeftLeg or BodyRegion.RightLeg).ToList();
+        var legBones = legSegs.Select(s => s.bone).ToHashSet();
+        foreach (var nm in new[] { "L_Foot", "R_Foot" })
+            if (_byName.TryGetValue(nm, out int lb)) legBones.Add(lb);
         var torsoXZ = _byName.TryGetValue("C_Hip", out int hipIdx)
             ? new Vector2(bindWorld[hipIdx].Translation.X, bindWorld[hipIdx].Translation.Z)
             : Vector2.Zero;
@@ -399,12 +403,24 @@ public sealed partial class Skeleton
             bool hasSheet = isVertSheet || isRibbonStrand;
 
             var upMap = new Dictionary<int, (int parent, float len)>();
+            var radialTail = new HashSet<int>();
             var sideLinks = new List<(int a, int b, float len)>();
             int[] sheetOrder = [];
+            float RadXZ(int b) => (new Vector2(bindWorld[b].Translation.X, bindWorld[b].Translation.Z) - torsoXZ).Length();
+            bool IsUpAncestor(int anc, int node)
+            {
+                int cur = node, guard = 0;
+                while (upMap.TryGetValue(cur, out var up) && guard++ < 256)
+                {
+                    if (up.parent == anc) return true;
+                    cur = up.parent;
+                }
+                return false;
+            }
             if (isVertSheet)
             {
                 sheetOrder = [.. nonArm.OrderByDescending(m => bindWorld[m].Translation.Y)];
-                // Each particle hangs from the nearest steeply-higher particle (dy/d >= 0.45 so sloped waistbands stay pinned)
+                // Pass 1: each particle hangs from the nearest steeply-higher particle (dy/d >= 0.45 so sloped waistbands stay pinned)
                 foreach (int m in sheetOrder)
                 {
                     var pm = bindWorld[m].Translation;
@@ -423,6 +439,46 @@ public sealed partial class Skeleton
                     }
                     if (bestU >= 0) upMap[m] = (bestU, bestDist);
                 }
+                // Pass 2: horizontally-extending free cloth tails (e.g. Elena's scarf tails modeled straight back at neck height)
+                // have no steeply-higher neighbor, so link outward-protruding particles radially back toward the torso core.
+                // Tangential waistbands have dr/d ≈ 0 and stay pinned.
+                foreach (int m in sheetOrder.Where(m => !upMap.ContainsKey(m)).OrderBy(RadXZ))
+                {
+                    float rm = RadXZ(m);
+                    if (rm <= 0.12f) continue;
+                    var pm = bindWorld[m].Translation;
+                    int bestU = -1; float bestScore = float.MaxValue; float bestDist = 0f;
+                    foreach (int u in sheetOrder)
+                    {
+                        if (u == m) continue;
+                        float ru = RadXZ(u);
+                        float dr = rm - ru;
+                        if (dr < 0.02f) continue;
+                        var pu = bindWorld[u].Translation;
+                        if (MathF.Abs(pu.Y - pm.Y) >= 0.10f) continue;
+                        float d = Vector3.Distance(pm, pu);
+                        if (d > 0.18f || dr / d < 0.45f) continue;
+                        if (IsUpAncestor(m, u)) continue;
+                        float score = d - dr * 0.25f;
+                        if (score < bestScore) { bestScore = score; bestU = u; bestDist = d; }
+                    }
+                    if (bestU >= 0) { upMap[m] = (bestU, bestDist); radialTail.Add(m); }
+                }
+                // Topologically sort sheetOrder (parents before children in upMap) for clean PBD propagation
+                var topo = new List<int>(sheetOrder.Length);
+                var vis = new HashSet<int>();
+                void VisitUp(int m)
+                {
+                    if (!vis.Add(m)) return;
+                    if (upMap.TryGetValue(m, out var up)) VisitUp(up.parent);
+                    topo.Add(m);
+                }
+                foreach (int m in sheetOrder) VisitUp(m);
+                sheetOrder = [.. topo];
+                foreach (int m in sheetOrder)
+                    if (upMap.TryGetValue(m, out var up) && radialTail.Contains(up.parent))
+                        radialTail.Add(m);
+
                 var sideSeen = new HashSet<(int, int)>();
                 foreach (int m in sheetOrder)
                 {
@@ -468,22 +524,40 @@ public sealed partial class Skeleton
                 }
             }
             var sheetSet = sheetOrder.ToHashSet();
+            // Cumulative arc distance along upMap from the pinned root (handles both vertical drop and horizontal scarf tails)
+            var chainDist = new Dictionary<int, float>(sheetOrder.Length);
+            foreach (int m in sheetOrder)
+                chainDist[m] = upMap.TryGetValue(m, out var up) ? chainDist.GetValueOrDefault(up.parent) + up.len : 0f;
+
+            // Wide loose skirts/coats/cloaks sit well outside the legs in bind pose: keep the whole group driven by torso/hip
+            // (and let leg capsules push it out via collision) instead of gluing the back of a bell skirt to the thighs.
+            bool skipLegDriversGroup = false;
+            if (loose && nonArm.Count >= 3 && legSegs.Count > 0)
+            {
+                var legDists = nonArm.Select(m => legSegs.Min(sg => DistToSegment(bindWorld[m].Translation, sg.a, sg.b))).OrderBy(d => d).ToList();
+                bool anyLegSkin = nonArm.Any(m => _sharedSkin.Any(kv => kv.Value > 0.1f && kv.Key.Item1 == m && legBones.Contains(kv.Key.Item2)));
+                skipLegDriversGroup = !anyLegSkin && legDists[legDists.Count / 2] > 0.17f;
+            }
 
             foreach (int m in members)
             {
                 var x = bindWorld[m].Translation;
                 bool armP = isArm[m];
+                bool mSharesLeg = !armP && _sharedSkin.Any(kv => kv.Value > 0.1f && kv.Key.Item1 == m && legBones.Contains(kv.Key.Item2));
                 var validSegs = segs.Where(sg =>
                 {
                     if (armP)
                         return sg.region is BodyRegion.LeftArm or BodyRegion.RightArm || _names[sg.bone] is "C_Chest" or "C_Spine2" or "C_Neck";
-                    // Non-arm cloth: never grab A-pose forearms, and skip thigh/leg drivers for waist/torso particles above the thigh socket
+                    // Non-arm cloth: never grab A-pose forearms, and skip thigh/leg drivers for waist/torso particles above the
+                    // thigh socket or for wide skirts/cloaks that sit well outside the legs (they hang from C_Hip and collide with legs).
                     if (sg.region is BodyRegion.LeftArm or BodyRegion.RightArm) return false;
                     if (sg.region is BodyRegion.LeftLeg or BodyRegion.RightLeg)
                     {
+                        if (skipLegDriversGroup) return false;
                         var ab = sg.b - sg.a;
                         float lenSq = ab.LengthSquared();
                         if (lenSq >= 1e-10f && Vector3.Dot(x - sg.a, ab) / lenSq < -0.02f) return false;
+                        if (!mSharesLeg && DistToSegment(x, sg.a, sg.b) > 0.17f) return false;
                     }
                     return true;
                 }).ToList();
@@ -541,11 +615,21 @@ public sealed partial class Skeleton
                     {
                         _clothPull[m] = 0.01f; _clothDev[m] = 0.35f; _clothGrav[m] = 0.85f;
                     }
+                    else if (radialTail.Contains(m))
+                    {
+                        // Horizontally-modeled free tail (scarf/cape): near-zero spring pull toward its artificial
+                        // sticking-out bind pose so gravity can drape it naturally without fighting the bind pose.
+                        float reachDist = MathF.Max(drop, chainDist.GetValueOrDefault(m));
+                        _clothPull[m] = 0.001f;
+                        _clothDev[m] = MathF.Max(0.20f, reachDist * 2.0f);
+                        _clothGrav[m] = 1.0f;
+                    }
                     else
                     {
-                        _clothPull[m] = Math.Clamp(0.008f / (0.06f + drop * 1.2f), 0.006f, 0.10f);
-                        _clothDev[m] = MathF.Max(0.15f, drop * 1.15f);
-                        _clothGrav[m] = nonArmSpanY >= 0.35f ? 0.9f : 0.55f;
+                        float reachDist = MathF.Max(drop, chainDist.GetValueOrDefault(m));
+                        _clothPull[m] = Math.Clamp(0.008f / (0.06f + reachDist * 1.2f), 0.006f, 0.10f);
+                        _clothDev[m] = MathF.Max(0.15f, reachDist * 1.55f);
+                        _clothGrav[m] = nonArmSpanY >= 0.35f || reachDist >= 0.30f ? 0.9f : 0.55f;
                     }
                 }
                 else if (loose) { _clothPull[m] = Math.Clamp(0.006f / reach, 0.02f, 0.14f); _clothDev[m] = MathF.Min(0.3f * reach, 0.15f); _clothGrav[m] = 0.5f; }
@@ -825,6 +909,15 @@ public sealed partial class Skeleton
                     float endR = c.Shape == 5 && c.EndRadius > 0 ? c.EndRadius : c.Radius;
                     set.Add(new Collider(j, pj, c.Position, c.PairPosition, c.Radius, endR, c.Shape == 1, c.RotationOffset));
                 }
+                // If a body collider set omits the neck/skull (e.g. Cammy C2's chain only has chest/arm/leg shapes),
+                // add a slim neck-to-head capsule and skull sphere so long hair can't phase through the throat/head.
+                if (set.Count > 0 && _byName.TryGetValue("C_Head", out int chHead) && _byName.TryGetValue("C_Neck", out int chNeck)
+                    && !set.Any(c => c.Joint == chHead || c.Pair == chHead)
+                    && set.Any(c => c.Joint == chNeck || c.Pair == chNeck || (_byName.TryGetValue("C_Chest", out int cc) && (c.Joint == cc || c.Pair == cc))))
+                {
+                    set.Add(new Collider(chNeck, chHead, Vector3.Zero, Vector3.Zero, 0.055f, 0.055f, false));
+                    set.Add(new Collider(chHead, chHead, new Vector3(0f, 0.07f, 0.01f), Vector3.Zero, 0.068f, 0.068f, true));
+                }
                 _colliders.Add(set);
                 int setIdx = _colliders.Count - 1;
 
@@ -1024,6 +1117,13 @@ public sealed partial class Skeleton
                 foreach (var set in _colliders.ToList())
                     foreach (var c in set)
                         if (!body.Any(x => x.Joint == c.Joint && x.Pair == c.Pair && x.Pos == c.Pos && x.PairPos == c.PairPos)) body.Add(c);
+            // Add neck-to-head and skull colliders when missing so Havok braids/ponytails can't pass through the throat/head
+            if (_byName.TryGetValue("C_Head", out int hHead) && _byName.TryGetValue("C_Neck", out int hNeck)
+                && !body.Any(c => c.Joint == hHead || c.Pair == hHead))
+            {
+                body.Add(new Collider(hNeck, hHead, Vector3.Zero, Vector3.Zero, 0.055f, 0.055f, false));
+                body.Add(new Collider(hHead, hHead, new Vector3(0f, 0.07f, 0.01f), Vector3.Zero, 0.068f, 0.068f, true));
+            }
             // Particles on the head don't meet the arms: raised arms beside the head pushed them into the skull (Chun-Li 003's
             // hair sank into her head in a jump with the arms up). The head isn't a collider, so nothing pushed them back out.
             var nearHeadSet = new List<Collider>(body);
@@ -1051,6 +1151,7 @@ public sealed partial class Skeleton
         if (anyCloth)
         {
             var set = new List<Collider>(torsoCapsules);
+            if (shoulderGirdle is { } csg) set.Add(csg);
             if (_byName.TryGetValue("C_Hip", out int hip) && _byName.TryGetValue("L_Thigh", out int lt) && _byName.TryGetValue("R_Thigh", out int rt)
                 && _boneSamples.TryGetValue(hip, out var hipVerts) && hipVerts.Count >= 20 && Matrix4x4.Invert(bindWorld[hip], out var invHip))
             {
@@ -1164,33 +1265,54 @@ public sealed partial class Skeleton
             }
             if (_havok[i])
             {
-                // Havok particle: a free point with inertia, gently pulled toward where it sits rigidly on the anchor,
+                // Havok particle: a free point with inertia, gently pulled toward its rigid direction from the parent,
                 // kept at its rest distance from the particle above it. Its orientation stays rigid.
                 var rigid = animated[i];
                 var goal = rigid.Translation;
                 var up = World[p].Translation;
-                if (reset) _tail[i] = _prevTail[i] = goal;
+                if (reset) { _tail[i] = _prevTail[i] = goal; _prevTarget[i] = up; }
                 else
                 {
-                    var hn = _tail[i] + (_tail[i] - _prevTail[i]) * Tune.HavokKeep + (goal - _tail[i]) * Tune.HavokPull + new Vector3(0, -9.8f, 0) * gravityScale * dt2;
+                    // Carry part of the parent's translation (without skull rotation) so fast bends/rises don't fling
+                    // Havok braids wildly over the front of the body before settling.
+                    var hCarried = (up - _prevTarget[i]) * 0.5f;
+                    _prevTarget[i] = up;
+                    _tail[i] += hCarried; _prevTail[i] += hCarried;
+                    var rigidDir = goal - animated[p].Translation;
+                    // Measure the cone & pull relative to the simulated parent segment when the parent is itself a Havok particle
+                    // (matching Chain's parent-relative angle limit), so a tilted head doesn't bend the whole lower braid forward.
+                    var refDir = rigidDir;
+                    if (_havok[p] && _effParent[p] >= 0)
+                    {
+                        int gp = _effParent[p];
+                        var pRigid = animated[p].Translation - animated[gp].Translation;
+                        var pSim = up - World[gp].Translation;
+                        if (pRigid.LengthSquared() > 1e-10f && pSim.LengthSquared() > 1e-10f)
+                            refDir = Vector3.Transform(rigidDir, FromTo(pRigid, pSim));
+                    }
                     int hset = _havokNearHead.Length > i && _havokNearHead[i] && _havokNearHeadSet >= 0 ? _havokNearHeadSet : _havokColSet;
-                    if (hset >= 0) hn = Collide(hn, 0.03f, _colliders[hset]);
+                    bool blocked = hset >= 0 && IsObstructed(up, up + refDir, _colliders[hset], threshold: 0.025f);
+                    float baseHmax = Tune.HavokMax * MathF.PI / 180f * amount;
+                    float hmax = blocked ? MathF.Max(baseHmax, 135f * MathF.PI / 180f * amount) : baseHmax;
+                    hmax = MathF.Min(hmax, MathF.PI);
+                    float pull = blocked ? 0f : Tune.HavokPull;
+                    var hn = _tail[i] + (_tail[i] - _prevTail[i]) * Tune.HavokKeep + (up + refDir - _tail[i]) * pull + new Vector3(0, -9.8f, 0) * gravityScale * dt2;
+                    if (hset >= 0) hn = CollideSegment(up, hn, 0.03f, _colliders[hset]);
                     var d = hn - up;
                     float hdl = d.Length();
                     if (hdl > 1e-6f) hn = up + d * (_restLen[i] / hdl);
-                    if (hset >= 0) hn = Collide(hn, 0.03f, _colliders[hset]);
-                    // Stay within a cone around the rigid direction, so a strand can't fall through the body
-                    var rigidDir = goal - animated[p].Translation;
-                    var hq = FromTo(rigidDir, hn - up);
-                    float ha = 2f * MathF.Acos(Math.Clamp(hq.W, -1f, 1f)), hmax = MathF.Min(Tune.HavokMax * MathF.PI / 180f * amount, MathF.PI);
+                    if (hset >= 0) hn = CollideSegment(up, hn, 0.03f, _colliders[hset]);
+                    // Stay within a cone around the parent-relative direction, so a strand can't fold unnaturally through the body.
+                    var hq = FromTo(refDir, hn - up);
+                    float ha = 2f * MathF.Acos(Math.Clamp(hq.W, -1f, 1f));
                     if (ha > hmax && ha > 1e-5f)
                     {
                         hq = Quaternion.Slerp(Quaternion.Identity, hq, hmax / ha);
-                        var dirN = rigidDir.LengthSquared() > 1e-12f ? Vector3.Normalize(rigidDir) : Vector3.UnitY;
+                        var dirN = refDir.LengthSquared() > 1e-12f ? Vector3.Normalize(refDir) : Vector3.UnitY;
                         hn = up + Vector3.Transform(dirN, hq) * _restLen[i];
                         if (hset >= 0)
                         {
-                            hn = Collide(hn, 0.03f, _colliders[hset]);
+                            hn = CollideSegment(up, hn, 0.03f, _colliders[hset]);
                             var d2 = hn - up; float l2 = d2.Length();
                             if (l2 > 1e-6f) hn = up + d2 * (_restLen[i] / l2);
                         }
@@ -1224,12 +1346,16 @@ public sealed partial class Skeleton
             var head = World[i].Translation;
             var target = (_cur[c] * World[i]).Translation;
             float len = Vector3.Distance(target, head);
-            if (reset || len < 1e-6f) { _tail[i] = _prevTail[i] = _prevTarget[i] = target; continue; }
+            bool freeHang = _maxAngle[i] >= 75f * MathF.PI / 180f && _spring[i] < 0.02f && _gravity[i].LengthSquared() > 16f;
+            var carryRef = freeHang ? head : target;
+            if (reset || len < 1e-6f) { _tail[i] = _prevTail[i] = target; _prevTarget[i] = carryRef; continue; }
 
-            // Ride along with the body: shift the point and its history together, so this adds no speed
+            // Ride along with the body: shift the point and its history together, so this adds no speed.
+            // Free-hanging long strands carry only pivot translation (not skull rotation), so a backbend doesn't
+            // teleport braids forward through the neck/chest.
             float follow = MathF.Max(_follow[i] + (1f - _follow[i]) * Math.Clamp(1f - amount, 0f, 1f), Tune.Carry);
-            var carried = (target - _prevTarget[i]) * follow;
-            _prevTarget[i] = target;
+            var carried = (carryRef - _prevTarget[i]) * follow;
+            _prevTarget[i] = carryRef;
             _tail[i] += carried; _prevTail[i] += carried;
             // The spring restores the segment toward its animated direction in world space, not toward the parent's
             // simulated frame: otherwise a sagging root drags every segment's goal down with it and a stiff short strand
@@ -1244,7 +1370,7 @@ public sealed partial class Skeleton
             float spring = Math.Clamp(_spring[i] * tune.SpringScale + tune.SpringAdd, 0f, 1f);
             float colR = tune.ColRadiusCap < 0 ? _colRadiusRaw[i] : MathF.Min(_colRadiusRaw[i], tune.ColRadiusCap);
             var tail = _tail[i] + (_tail[i] - _prevTail[i]) * (1f - damp) + (rest - _tail[i]) * spring + _gravity[i] * gravityScale * tune.GravScale * dt2;
-            if (_colSet[i] >= 0 && tune.ColScale > 0) tail = Collide(tail, colR, _colliders[_colSet[i]], tune.ColScale);
+            if (_colSet[i] >= 0 && tune.ColScale > 0) tail = CollideSegment(head, tail, colR, _colliders[_colSet[i]], tune.ColScale);
             var dir = tail - head;
             float dl = dir.Length();
             tail = dl > 1e-6f ? head + dir * (len / dl) : target;
@@ -1252,12 +1378,20 @@ public sealed partial class Skeleton
             var limRef = tune.LimitToAnimated && animDir.LengthSquared() > 1e-12f ? Vector3.Normalize(animDir) * len : target - head;
             var lq = FromTo(limRef, tail - head);
             float angle = 2f * MathF.Acos(Math.Clamp(lq.W, -1f, 1f));
-            float max = MathF.Min(_maxAngle[i] * amount * tune.LimitScale, MathF.PI);
-            if (angle > max && angle > 1e-5f)
+            float baseMax = MathF.Min(_maxAngle[i] * amount * tune.LimitScale, MathF.PI);
+            float max = baseMax;
+            // When the rigid cone axis itself points deep into a body collider (neck/chest during a backbend stretch),
+            // widen a free-hanging strand up to its game angle limit instead of the halved LimitScale cone, so the clamp
+            // won't shove braids through the neck onto the front chest.
+            if (freeHang && limRef.LengthSquared() > 1e-10f && _colSet[i] >= 0 && tune.ColScale > 0
+                && IsObstructed(head, head + limRef, _colliders[_colSet[i]], tune.ColScale, threshold: 0.025f))
+                max = MathF.Min(_maxAngle[i] * amount, MathF.PI);
+            bool clamped = angle > max && angle > 1e-5f;
+            if (clamped)
                 tail = head + Vector3.Transform(limRef, Quaternion.Slerp(Quaternion.Identity, lq, max / angle));
-            if (tune.CollideAfter && _colSet[i] >= 0 && tune.ColScale > 0)
+            if ((tune.CollideAfter || clamped) && _colSet[i] >= 0 && tune.ColScale > 0)
             {
-                tail = Collide(tail, colR, _colliders[_colSet[i]], tune.ColScale);
+                tail = CollideSegment(head, tail, colR, _colliders[_colSet[i]], tune.ColScale);
                 var d2 = tail - head; float l2 = d2.Length();
                 if (l2 > 1e-6f) tail = head + d2 * (len / l2);
             }
@@ -1344,6 +1478,55 @@ public sealed partial class Skeleton
             if (dist < min && dist > 1e-6f) p = closest + d * (min / dist);
         }
         return p;
+    }
+
+    /// <summary>
+    /// Collides both the midpoint and the tip of segment head→tail against body colliders so a long braid/ponytail
+    /// segment can't cut straight through the neck/chest when both endpoints sit just outside opposite sides.
+    /// Skips the midpoint push for any collider that already contains head (prevents kicking scalp roots outward).
+    /// </summary>
+    private Vector3 CollideSegment(Vector3 head, Vector3 tail, float radius, List<Collider> set, float scale = 1f)
+    {
+        foreach (var c in set)
+        {
+            var a = Vector3.Transform(c.Pos, World[c.Joint]);
+            var b = c.Sphere ? a : Vector3.Transform(c.PairPos, World[c.Pair]);
+            var ab = b - a;
+            float abLenSq = ab.LengthSquared();
+            // Skip midpoint push if head itself is already inside this collider
+            float th = !c.Sphere && abLenSq > 1e-10f ? Math.Clamp(Vector3.Dot(head - a, ab) / abLenSq, 0f, 1f) : 0f;
+            float rh = c.Sphere ? c.R0 : c.R0 + (c.R1 - c.R0) * th;
+            if (Vector3.Distance(head, a + ab * th) < rh * scale) continue;
+
+            var mid = (head + tail) * 0.5f;
+            float tm = !c.Sphere && abLenSq > 1e-10f ? Math.Clamp(Vector3.Dot(mid - a, ab) / abLenSq, 0f, 1f) : 0f;
+            var closest = a + ab * tm;
+            float rm = c.Sphere ? c.R0 : c.R0 + (c.R1 - c.R0) * tm;
+            var d = mid - closest;
+            float dist = d.Length(), min = rm * scale + radius;
+            if (dist < min && dist > 1e-6f) tail += d * ((min - dist) / dist);
+        }
+        return Collide(tail, radius, set, scale);
+    }
+
+    /// <summary>True when the midpoint or endpoint of segment start→end penetrates deeper than threshold into any collider.</summary>
+    private bool IsObstructed(Vector3 start, Vector3 end, List<Collider> set, float scale = 1f, float threshold = 0.015f)
+    {
+        var mid = (start + end) * 0.5f;
+        foreach (var c in set)
+        {
+            var a = Vector3.Transform(c.Pos, World[c.Joint]);
+            var b = c.Sphere ? a : Vector3.Transform(c.PairPos, World[c.Pair]);
+            var ab = b - a;
+            float abLenSq = ab.LengthSquared();
+            float tm = !c.Sphere && abLenSq > 1e-10f ? Math.Clamp(Vector3.Dot(mid - a, ab) / abLenSq, 0f, 1f) : 0f;
+            float rm = (c.Sphere ? c.R0 : c.R0 + (c.R1 - c.R0) * tm) * scale;
+            if (Vector3.Distance(mid, a + ab * tm) < rm - threshold) return true;
+            float te = !c.Sphere && abLenSq > 1e-10f ? Math.Clamp(Vector3.Dot(end - a, ab) / abLenSq, 0f, 1f) : 0f;
+            float re = (c.Sphere ? c.R0 : c.R0 + (c.R1 - c.R0) * te) * scale;
+            if (Vector3.Distance(end, a + ab * te) < re - threshold) return true;
+        }
+        return false;
     }
 
     private static Quaternion FromTo(Vector3 a, Vector3 b)

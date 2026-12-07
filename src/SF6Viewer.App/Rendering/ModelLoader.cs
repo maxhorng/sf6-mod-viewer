@@ -167,7 +167,7 @@ public static class ModelLoader
         var model = new CpuModel();
         var texturesToRead = new ConcurrentDictionary<string, FileLocation>();
 
-        CostumeColorPreset? preset = null;
+        CostumeColorPreset? preset = null, basePreset = null;
         if (presetPath is not null)
         {
             try
@@ -177,6 +177,29 @@ public static class ModelLoader
                 else model.Warnings.Add("Color preset not found: " + Path.GetFileName(presetPath));
             }
             catch (Exception ex) { model.Warnings.Add($"Color preset: {ex.Message}"); }
+
+            // Color 1 (cmd_001) on some costumes (A.K.I. 001/004, Jamie 004, Ingrid 002) is only a partial/stale delta on top
+            // of the costume's base preset cmd_000; load cmd_000 as the fallback layer beneath cmd_001's enabled slots
+            // (only when cmd_001 isn't a mod replacement and cmd_000 actually carries non-neutral colors).
+            if (presetPath.EndsWith("_cmd_001.user.2", StringComparison.OrdinalIgnoreCase))
+            {
+                var pLoc = vfs.Locate(presetPath);
+                var basePath = presetPath[..^"_cmd_001.user.2".Length] + "_cmd_000.user.2";
+                var bLoc = vfs.Locate(basePath);
+                if (bLoc is not null && (pLoc is null || !vfs.IsModFile(pLoc) || vfs.IsModFile(bLoc)))
+                {
+                    try
+                    {
+                        if (vfs.ReadFile(basePath) is { } bBytes)
+                        {
+                            var bp = CostumeColorPreset.Read(bBytes);
+                            bool hasAny = bp.Clusters.Any(c => c.Slots.Any(s => s.Weight > 0 && Vector3.Distance(s.Color, new Vector3(0.73f)) > 0.05f));
+                            if (hasAny) basePreset = bp;
+                        }
+                    }
+                    catch (Exception) { }
+                }
+            }
         }
 
         // Skin color: some bodies leave their skin slot disabled (Dee Jay 002) and take the head's skin color in game
@@ -185,6 +208,11 @@ public static class ModelLoader
         if (preset is not null)
         {
             var headSlots = ZeroRateOff(preset.Find(0, "esf_Head00"));
+            if ((headSlots is null || !headSlots[0].Enabled) && basePreset is not null)
+            {
+                var bHead = ZeroRateOff(basePreset.Find(0, "esf_Head00"));
+                if (bHead is not null && bHead[0].Enabled) headSlots = bHead;
+            }
             if (headSlots is null || !headSlots[0].Enabled)
             {
                 var headPart = parts.FirstOrDefault(p => PartNumber(p.MeshPath) == 0 && p.SourcePresetPath is not null);
@@ -263,14 +291,25 @@ public static class ModelLoader
                     {
                         var slots = preset?.Find(partNumber, matName);
                         var srcSlots = sourcePreset?.Find(partNumber, matName);
-                        if (!m.ShaderPath.Contains("Hair", StringComparison.OrdinalIgnoreCase)) { slots = ZeroRateOff(slots); srcSlots = ZeroRateOff(srcSlots); }
+                        var baseSlots = basePreset?.Find(partNumber, matName);
+                        bool isHairMat = m.ShaderPath.Contains("Hair", StringComparison.OrdinalIgnoreCase);
+                        if (!isHairMat) { slots = ZeroRateOff(slots); srcSlots = ZeroRateOff(srcSlots); baseSlots = ZeroRateOff(baseSlots); }
                         var t = new Vector4[8];
                         bool any = false;
                         bool skinMat = Has("Character_Body") || Has("Character_Face");
                         for (int i = 0; i < 8; i++)
                         {
                             t[i] = new Vector4(0.5f, 0.5f, 0.5f, 0);
-                            var off = slots is not null && slots[i].Weight > 0 ? slots[i] : srcSlots is not null && srcSlots[i].Weight > 0 ? srcSlots[i] : (ColorSlot?)null;
+                            // If the mdf2 turns this slot off (BlendRate == 0, e.g. Jamie's drink-level-4 face flush on slot 7),
+                            // non-hair materials keep it off unless the preset explicitly enabled a positive BlendRate.
+                            bool mdfZeroRate = !isHairMat && m.Properties.TryGetValue($"CustomizeColor_{i}_BlendRate", out var mbr) && mbr.Length > 0 && mbr[0] <= 0f;
+                            float EffectiveWeight(ColorSlot s) => mdfZeroRate && !s.ExplicitRate ? 0f : s.Weight;
+
+                            // Disabled fallback: when cmd_000 exists for this material beneath cmd_001, cmd_000's value wins
+                            // over cmd_001's disabled leftover (fixing A.K.I. 001 grey cloth + bright-red face & Ingrid 002).
+                            ColorSlot? off = baseSlots is not null
+                                ? (baseSlots[i].Weight > 0 ? baseSlots[i] : (ColorSlot?)null)
+                                : (slots is not null && slots[i].Weight > 0 ? slots[i] : srcSlots is not null && srcSlots[i].Weight > 0 ? srcSlots[i] : (ColorSlot?)null);
                             // Mod material files often set every CustomizeColor to pure white: a placeholder, and the preset's own
                             // (disabled) color is what the game shows (Mai 003: lips, brows, eye liner, robe). Skin tone (slot 0
                             // of the face/body) is the exception: a disabled one is often a leftover (AKI's bright red)
@@ -278,8 +317,9 @@ public static class ModelLoader
                                 && m.Properties.TryGetValue($"CustomizeColor_{i}", out var wv) && wv.Length >= 3 && wv[0] > 0.99f && wv[1] > 0.99f && wv[2] > 0.99f;
                             // Preset colors are sRGB bytes; the shader multiplies in linear space (sRGB 0.73 = linear 0.5 = neutral).
                             // mdf2 CustomizeColor_N values are already linear (default 0.5).
-                            if (slots is not null && slots[i].Enabled) { t[i] = new Vector4(ToLinear(slots[i].Color), slots[i].Weight); any = true; continue; }
-                            if (srcSlots is not null && srcSlots[i].Enabled) { t[i] = new Vector4(ToLinear(srcSlots[i].Color), srcSlots[i].Weight); any = true; continue; }
+                            if (slots is not null && slots[i].Enabled) { float w = EffectiveWeight(slots[i]); t[i] = new Vector4(ToLinear(slots[i].Color), w); any |= w > 0; continue; }
+                            if (srcSlots is not null && srcSlots[i].Enabled) { float w = EffectiveWeight(srcSlots[i]); t[i] = new Vector4(ToLinear(srcSlots[i].Color), w); any |= w > 0; continue; }
+                            if (baseSlots is not null && baseSlots[i].Enabled) { float w = EffectiveWeight(baseSlots[i]); t[i] = new Vector4(ToLinear(baseSlots[i].Color), w); any |= w > 0; continue; }
                             if (!whitePlaceholder && m.Properties.TryGetValue($"CustomizeColor_{i}", out var v) && v.Length >= 3
                                 && Vector3.Distance(new Vector3(v[0], v[1], v[2]), new Vector3(0.5f)) >= 0.02f)
                             {
@@ -289,9 +329,9 @@ public static class ModelLoader
                                 continue;
                             }
                             // A disabled slot's color still shows in game, below the material's own color
-                            if (off is { } o) { t[i] = new Vector4(ToLinear(o.Color), o.Weight); any = true; }
+                            if (off is { } o) { float w = EffectiveWeight(o); t[i] = new Vector4(ToLinear(o.Color), w); any |= w > 0; }
                         }
-                        if (Has("Character_Body") && slots?[0].Enabled != true && srcSlots?[0].Enabled != true)
+                        if (Has("Character_Body") && slots?[0].Enabled != true && srcSlots?[0].Enabled != true && baseSlots?[0].Enabled != true)
                         {
                             if (headSkin is { } hs) { t[0] = new Vector4(ToLinear(hs.Color), hs.Weight); any = true; }
                             // No preset skin color for the body: it shows the face's skin tone in game. A mod body mdf2 with

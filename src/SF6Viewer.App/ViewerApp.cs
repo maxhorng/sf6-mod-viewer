@@ -261,10 +261,12 @@ public sealed partial class ViewerApp : IDisposable
             int tris = _model.Parts.Sum(p => p.Triangles);
             _status = Loc.F("Loaded {0} parts, {1} triangles ({2}s)", m.Parts.Count, tris.ToString("N0"), _loadTimer.Elapsed.TotalSeconds.ToString("F1"))
                       + (m.Warnings.Count > 0 ? Loc.F(", {0} warnings", m.Warnings.Count) : "");
+            DebugConsole.Log($"Loaded esf{_settings.LastCharacter:000}/{_settings.LastCostume:000} col={_settings.LastColor}: {m.Parts.Count} parts, {tris:N0} tris, {m.Errors.Count} errors, {m.Warnings.Count} warnings");
         }
         else
         {
             _status = LoadFailedText(task.Exception?.GetBaseException());
+            DebugConsole.Log(_status);
             CrashGuard.EndLoad();
         }
 
@@ -443,22 +445,6 @@ public sealed partial class ViewerApp : IDisposable
             ImGui.EndTabBar();
         }
         // Desktop pet: a big card always at the bottom of the panel (not in the editor window)
-        ImGui.TextColored(_activeModId is not null ? Theme.Mod : Theme.TextDim,
-            _activeModId is not null
-                ? Loc.F("Edits apply to this mod only ({0})", _activeModId)
-                : Loc.T("Edits apply to the vanilla costume"));
-        if (_activeModId is not null && !_edits.HasEdits(_settings.LastCharacter, _settings.LastCostume, _activeModId)
-            && _edits.HasEdits(_settings.LastCharacter, _settings.LastCostume, null))
-        {
-            if (ImGui.Button(Loc.T("Copy previous / vanilla edits to this mod") + "##copylegacy", new Vector2(-1, 0)))
-            {
-                _edits.CopyCostumeEdits(_settings.LastCharacter, _settings.LastCostume, null, _activeModId);
-                _edits.SaveIfChanged(force: true);
-                LoadCostume(_settings.LastCharacter, _settings.LastCostume, frame: false);
-                return;
-            }
-            Theme.HelpTip(Loc.T("Copies the saved edits from the vanilla/legacy slot into this mod so you can keep editing them here."));
-        }
         if (!EditorMode)
         {
             ImGui.SetCursorPosY(ImGui.GetWindowHeight() - ImGui.GetStyle().WindowPadding.Y - PetCardHeight);
@@ -467,22 +453,6 @@ public sealed partial class ViewerApp : IDisposable
         ImGui.End();
 
         DrawViewportOverlay(panelW);
-        ImGui.TextColored(_activeModId is not null ? Theme.Mod : Theme.TextDim,
-            _activeModId is not null
-                ? Loc.F("Edits apply to this mod only ({0})", _activeModId)
-                : Loc.T("Edits apply to the vanilla costume"));
-        if (_activeModId is not null && !_edits.HasEdits(_settings.LastCharacter, _settings.LastCostume, _activeModId)
-            && _edits.HasEdits(_settings.LastCharacter, _settings.LastCostume, null))
-        {
-            if (ImGui.Button(Loc.T("Copy previous / vanilla edits to this mod") + "##copylegacy", new Vector2(-1, 0)))
-            {
-                _edits.CopyCostumeEdits(_settings.LastCharacter, _settings.LastCostume, null, _activeModId);
-                _edits.SaveIfChanged(force: true);
-                LoadCostume(_settings.LastCharacter, _settings.LastCostume, frame: false);
-                return;
-            }
-            Theme.HelpTip(Loc.T("Copies the saved edits from the vanilla/legacy slot into this mod so you can keep editing them here."));
-        }
         if (!EditorMode) Updater.DrawPrompt(_settings);
         DrawCrashNotice();
     }
@@ -722,6 +692,10 @@ public sealed partial class ViewerApp : IDisposable
         bool strict = _settings.StrictMode;
         if (ImGui.Checkbox(Loc.T("Strict mode") + "##strict", ref strict)) { _settings.StrictMode = strict; _settings.Save(); }
         Theme.HelpTip(Loc.T("Like the game: when a file is broken or missing (red in Warnings), show no model at all and list why,\ninstead of working around it. Use it to find which mod breaks a character."));
+        ImGui.SameLine(0, 12);
+        string dbgLabel = (DebugConsole.Visible ? Loc.T("Hide debug") : Loc.T("Debug console")) + "##debugcon";
+        if (ImGui.Button(dbgLabel)) DebugConsole.Toggle(BuildDebugDump);
+        Theme.HelpTip(Loc.T("Show or hide the debug console window (click again to hide without closing the viewer)."));
         if (_warnings.Count > 0 && ImGui.CollapsingHeader(Loc.F("Warnings ({0})", _warnings.Count) + "##warn", _errors.Count > 0 ? ImGuiTreeNodeFlags.DefaultOpen : ImGuiTreeNodeFlags.None))
         {
             ImGui.PushTextWrapPos(0);
@@ -729,6 +703,27 @@ public sealed partial class ViewerApp : IDisposable
             foreach (var w in _warnings.OrderBy(w => _errors.Contains(w) ? 0 : 1).Take(50)) ImGui.TextColored(_errors.Contains(w) ? ErrorColor : Theme.Warn, w);
             ImGui.PopTextWrapPos();
         }
+    }
+
+    private IEnumerable<string> BuildDebugDump()
+    {
+        yield return $"GameRoot: {_settings.GameRoot}";
+        yield return $"Costume: esf{_settings.LastCharacter:000} {_settings.LastCostume:000} color={_settings.LastColor} strict={_settings.StrictMode}";
+        yield return $"Status: {_status}";
+        foreach (var part in _model.Parts)
+            yield return $"  part {part.Label}: {part.Triangles:N0} tris, {part.Location.Origin} ({part.Location.Path})";
+        if (_errors.Count > 0)
+        {
+            yield return $"Errors ({_errors.Count}):";
+            foreach (var e in _errors.Take(20)) yield return "  [ERR] " + e;
+        }
+        if (_warnings.Count > 0)
+        {
+            yield return $"Warnings ({_warnings.Count}):";
+            foreach (var w in _warnings.Take(20)) yield return "  [WARN] " + w;
+        }
+        if (File.Exists(CrashGuard.LogPath))
+            yield return $"Crash log: {CrashGuard.LogPath}";
     }
 
     private void DrawPartsTable()

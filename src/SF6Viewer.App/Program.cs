@@ -14,6 +14,8 @@ Silk.NET.Windowing.Glfw.GlfwWindowing.RegisterPlatform();
 Silk.NET.Input.Glfw.GlfwInput.RegisterPlatform();
 
 string[] cli = Environment.GetCommandLineArgs().Skip(1).ToArray();
+if (cli.Length > 0 && cli[0].StartsWith("--", StringComparison.Ordinal) && cli[0] is not "--pet" and not "--editor")
+    SF6Viewer.App.Ui.DebugConsole.AttachParentForCli();
 SF6Viewer.App.Ui.CrashGuard.Install();
 // SF6_TUNE="knob=value;...": physics knobs for tests (see Skeleton.PhysTune)
 if (Environment.GetEnvironmentVariable("SF6_TUNE") is { } tune) SF6Viewer.App.Rendering.Skeleton.Tune = new SF6Viewer.App.Rendering.Skeleton.PhysTune().With(tune);
