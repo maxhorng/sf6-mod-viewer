@@ -37,11 +37,14 @@ public static class RecolorExporter
     private const string ExportMarker = ".sf6modviewer_export";
 
     private sealed record Edited(CpuPart Part, int MatIndex, CpuMaterial Mat, MdfMaterial Mdf, MaterialEdit Edit, string Albedo, string? Cmask1, string? Cmask2);
-    /// <summary>A material made see-through: its alpha map (ATOS, alpha in red) is scaled and its alpha test turned on</summary>
-    private sealed record SeeThrough(CpuPart Part, int MatIndex, MdfMaterial Mdf, float Opacity, string Atos);
+    /// <summary>A material made see-through or hidden: its alpha map (ATOS, alpha in red) is scaled (or created if it used a null placeholder) and alpha test / dither enabled</summary>
+    private sealed record SeeThrough(CpuPart Part, int MatIndex, CpuMaterial Mat, MdfMaterial Mdf, float Opacity, string? AtosType, string? Atos);
     private static readonly string[] AtosTypes = ["AlphaTranslucentOcclusionSSSMap", "AlphaTranslucentOcclusionCavityMap"];
-    /// <summary>mdf2 material flag BaseAlphaTestEnable (every alpha-tested material of the game has it)</summary>
+    private static readonly string[] FallbackAlphaProps = ["EyeTear_Alpha", "Transparent", "Glass_Alpha", "AlphaValue"];
+    /// <summary>mdf2 material flags: BaseTwoSideEnable (bit 0), BaseAlphaTestEnable (bit 1), ShadowCastDisable (bit 2)</summary>
+    private const uint BaseTwoSideFlag = 1u << 0;
     private const uint AlphaTestFlag = 1u << 1;
+    private const uint ShadowCastDisableFlag = 1u << 2;
 
     /// <summary>
     /// Slot swapping (moving a costume to another slot, e.g. C3 → C1) is only permitted when the costume's body mesh
@@ -126,12 +129,15 @@ public static class RecolorExporter
                     var m = mm.FirstOrDefault(x => x.Name == mat.Name);
                     if (m is not null && e.ChangesOpacity)
                     {
-                        var atos = m.FindTexture(AtosTypes);
-                        if (atos is not null && Baked(atos))
+                        var atosBind = m.Textures.FirstOrDefault(t => AtosTypes.Any(ty => t.Type.Equals(ty, StringComparison.OrdinalIgnoreCase)) && !string.IsNullOrEmpty(t.Path));
+                        if (atosBind is not null && Baked(atosBind.Path))
                             Log(string.Format(Loc("{0}: its opacity is already in the loaded exported mod; not applied again"), mat.Name));
-                        else if (atos is null || atos.StartsWith("systems/", StringComparison.OrdinalIgnoreCase))
+                        else if (atosBind is not null)
+                            seeThrough.Add(new SeeThrough(part, i, mat, m, Math.Clamp(e.Opacity, 0, 1), atosBind.Type, atosBind.Path));
+                        else if (FallbackAlphaProps.Any(p => m.Properties.ContainsKey(p)))
+                            seeThrough.Add(new SeeThrough(part, i, mat, m, Math.Clamp(e.Opacity, 0, 1), null, null));
+                        else
                             Log(string.Format(Loc("{0}: can't be made see-through (the material has no alpha map)"), mat.Name));
-                        else seeThrough.Add(new SeeThrough(part, i, m, Math.Clamp(e.Opacity, 0, 1), atos));
                     }
                     if (!e.ChangesColor && e.Gloss is null) continue;   // only the opacity
                     var albedo = m?.FindTexture(ModelLoader.AlbedoTypes);
@@ -156,6 +162,15 @@ public static class RecolorExporter
                 uint hash = 2166136261;   // FNV-1a of the original path: keeps two same-named files apart, same name every export
                 foreach (char ch in old.ToLowerInvariant()) hash = (hash ^ ch) * 16777619;
                 string tag = hash.ToString("x8")[..4];
+                return $"product/model/esf/esf{r.Character:000}/{r.Costume:000}/mvrecolor/{slug}/{name}_{tag}.tex".ToLowerInvariant();
+            }
+            string NewMaterialPath(string old, string partLabel, string matName)
+            {
+                string name = Path.GetFileNameWithoutExtension(old.Replace('\\', '/'));
+                string key = $"{old}|{partLabel}|{matName}".ToLowerInvariant();
+                uint hash = 2166136261;
+                foreach (char ch in key) hash = (hash ^ ch) * 16777619;
+                string tag = hash.ToString("x8");
                 return $"product/model/esf/esf{r.Character:000}/{r.Costume:000}/mvrecolor/{slug}/{name}_{tag}.tex".ToLowerInvariant();
             }
             void WriteTex(string resPath, byte[] data)
@@ -255,47 +270,177 @@ public static class RecolorExporter
                 replace[group.Key] = np;
             }
 
-            // 2b. Alpha maps of see-through materials: the alpha (red) scaled under the material, so the game's alpha test
-            // dithers it (0 = hidden). A material that wasn't alpha-tested had no alpha in use there: it starts from opaque.
-            var seeDone = new HashSet<SeeThrough>();   // the ones with alpha painted, which get the alpha test below
-            foreach (var group in seeThrough.GroupBy(x => x.Atos, StringComparer.OrdinalIgnoreCase))
+            // 2b. Alpha maps of see-through / hidden materials:
+            //   - Materials that originally bound a placeholder (systems/rendering/NullATOS.tex or NullGray.tex) get a
+            //     dedicated 16x16 solid ATOS texture bound only to that material in the .mdf2.
+            //   - Materials on a real ATOS whose UVs overlap another material get their own per-material ATOS copy so
+            //     neither material bleeds into the other.
+            //   - Non-overlapping materials share one modified ATOS texture (fast path).
+            //   - Materials with no ATOS slot at all (eyes, decals) are handled via their shader's native alpha floats below.
+            var seeDone = new HashSet<SeeThrough>();
+            var perMatReplace = new Dictionary<CpuPart, Dictionary<(string material, string type), string>>();
+            void BindMaterialTex(CpuPart part, string matName, string texType, string newPath)
+            {
+                if (!perMatReplace.TryGetValue(part, out var map)) perMatReplace[part] = map = [];
+                map[(matName, texType)] = newPath;
+            }
+            void LogSeeThrough(SeeThrough x) =>
+                Log(string.Format(Loc(x.Opacity <= 0.001f ? "{0}: hidden" : "{0}: see-through, {1:0}% opacity"), x.Mdf.Name, x.Opacity * 100));
+
+            byte[]? fallbackTexTemplate = null;
+            byte[]? FindTexTemplate()
+            {
+                if (fallbackTexTemplate is not null) return fallbackTexTemplate;
+                var (_, nr) = ReadTex(vfs, "systems/rendering/NullATOS.tex");
+                if (nr is not null) return fallbackTexTemplate = nr;
+                foreach (var u in users)
+                    foreach (var t in u.mdf.Textures)
+                    {
+                        if (string.IsNullOrEmpty(t.Path)) continue;
+                        var (_, tr) = ReadTex(vfs, t.Path);
+                        if (tr is not null) return fallbackTexTemplate = tr;
+                    }
+                return null;
+            }
+
+            // 2b-i. Placeholder / systems ATOS (NullATOS.tex, NullGray.tex, etc.): generate a dedicated 16x16 BC7 ATOS
+            foreach (var x in seeThrough.Where(x => x.Atos is not null && x.Atos.StartsWith("systems/", StringComparison.OrdinalIgnoreCase)))
+            {
+                var (ptex, praw) = ReadTex(vfs, x.Atos!);
+                var tpl = praw ?? FindTexTemplate();
+                if (tpl is null) { Log(string.Format(Loc("Texture not found: {0}"), x.Atos!)); continue; }
+                byte baseR = 255, baseG = 0, baseB = 255, baseA = 255;
+                if (ptex is not null)
+                {
+                    var ppx = TexDecoder.DecodeRgba32(ptex);
+                    if (ppx.Length >= 4) { baseR = ppx[0]; baseG = ppx[1]; baseB = ppx[2]; baseA = ppx[3]; }
+                }
+                byte outR = (byte)Math.Clamp(MathF.Round((x.Mdf.AlphaTest ? baseR : 255f) * x.Opacity), 0, 255);
+                const int sw = 16, sh = 16;
+                var rgba = new byte[sw * sh * 4];
+                for (int i = 0; i < sw * sh; i++)
+                {
+                    rgba[i * 4] = outR;
+                    rgba[i * 4 + 1] = baseG;
+                    rgba[i * 4 + 2] = baseB;
+                    rgba[i * 4 + 3] = baseA;
+                }
+                var np = NewMaterialPath(x.Atos!, x.Part.Label, x.Mdf.Name);
+                WriteTex(np, TexWriter.WriteBc7(tpl, rgba, sw, sh, srgb: false));
+                BindMaterialTex(x.Part, x.Mdf.Name, x.AtosType!, np);
+                seeDone.Add(x);
+                LogSeeThrough(x);
+            }
+
+            // 2b-ii. Real ATOS textures
+            foreach (var group in seeThrough.Where(x => x.Atos is not null && !x.Atos.StartsWith("systems/", StringComparison.OrdinalIgnoreCase))
+                                            .GroupBy(x => x.Atos!, StringComparer.OrdinalIgnoreCase))
             {
                 var (tex, raw) = ReadTex(vfs, group.Key);
                 if (tex is null) { Log(string.Format(Loc("Texture not found: {0}"), group.Key)); continue; }
                 Log(string.Format(Loc("Making {0} see-through..."), Path.GetFileName(group.Key)));
                 int w = tex.Width, h = tex.Height;
-                var px = TexDecoder.DecodeRgba32(tex);
-                var owner = new int[w * h];
-                Array.Fill(owner, -1);
+                var origPx = TexDecoder.DecodeRgba32(tex);
                 var here = group.ToList();
-                // Other materials on this map keep their alpha, also where their UVs overlap the edited ones' (else they'd
-                // turn see-through too) and where the dilation below would spill into them
+
+                // Mark texels used by any unedited material sharing this ATOS
+                var uneditedOwner = new int[w * h];
+                Array.Fill(uneditedOwner, -1);
                 foreach (var u in users.Where(u => string.Equals(u.mdf.FindTexture(AtosTypes), group.Key, StringComparison.OrdinalIgnoreCase)
                                                    && !here.Any(x => x.Part == u.part && x.MatIndex == u.index)))
-                    Rasterize(u.part.Mesh, u.index, w, h, useUv1: false, owner, here.Count, null);
-                for (int k = 0; k < here.Count; k++) Rasterize(here[k].Part.Mesh, here[k].MatIndex, w, h, useUv1: false, owner, k, null, overwrite: false);
-                Dilate(owner, null, w, h, 2);
-                var changed = new bool[w * h];
-                var texels = new int[here.Count];
-                for (int i = 0; i < owner.Length; i++)
+                    Rasterize(u.part.Mesh, u.index, w, h, useUv1: false, uneditedOwner, 0, null);
+
+                // Separate materials that can safely share one edited ATOS from those whose UVs overlap another
+                // material (or have collapsed UVs), which each get their own per-material ATOS copy.
+                var sharedOwner = new int[w * h];
+                Array.Fill(sharedOwner, -1);
+                var shared = new List<SeeThrough>();
+                var isolated = new List<(SeeThrough item, int[] mask, int texels)>();
+                foreach (var x in here)
                 {
-                    int o = owner[i];
-                    if (o < 0 || o >= here.Count) continue;
-                    texels[o]++;
-                    float a = here[o].Mdf.AlphaTest ? px[i * 4] : 255;
-                    px[i * 4] = (byte)Math.Clamp(MathF.Round(a * here[o].Opacity), 0, 255);
-                    changed[i] = true;
+                    var myMask = new int[w * h];
+                    Array.Fill(myMask, -1);
+                    Rasterize(x.Part.Mesh, x.MatIndex, w, h, useUv1: false, myMask, 0, null);
+                    int myTexels = 0;
+                    bool overlaps = false;
+                    for (int i = 0; i < myMask.Length; i++)
+                    {
+                        if (myMask[i] != 0) continue;
+                        myTexels++;
+                        if (uneditedOwner[i] >= 0 || sharedOwner[i] >= 0) overlaps = true;
+                    }
+                    if (myTexels == 0 || overlaps)
+                    {
+                        isolated.Add((x, myMask, myTexels));
+                    }
+                    else
+                    {
+                        int id = shared.Count;
+                        for (int i = 0; i < myMask.Length; i++)
+                            if (myMask[i] == 0) sharedOwner[i] = id;
+                        shared.Add(x);
+                    }
                 }
-                var np = NewPath(group.Key);
-                WriteTex(np, TexWriter.WriteBc7Changed(raw!, tex, px, w, h, changed) ?? TexWriter.WriteBc7(raw!, px, w, h, srgb: tex.Format.IsSrgb()));
-                replace[group.Key] = np;
-                for (int k = 0; k < here.Count; k++)
-                    if (texels[k] == 0) Log(string.Format(Loc("{0}: unchanged, its alpha map area is all shared with other materials"), here[k].Mdf.Name));
-                foreach (var x in here.Where((_, k) => texels[k] > 0))
+
+                if (shared.Count > 0)
                 {
+                    var owner = new int[w * h];
+                    for (int i = 0; i < owner.Length; i++)
+                        owner[i] = sharedOwner[i] >= 0 ? sharedOwner[i] : uneditedOwner[i] >= 0 ? shared.Count : -1;
+                    Dilate(owner, null, w, h, 2);
+                    var px = (byte[])origPx.Clone();
+                    var changed = new bool[w * h];
+                    for (int i = 0; i < owner.Length; i++)
+                    {
+                        int o = owner[i];
+                        if (o < 0 || o >= shared.Count) continue;
+                        float a = shared[o].Mdf.AlphaTest ? px[i * 4] : 255;
+                        px[i * 4] = (byte)Math.Clamp(MathF.Round(a * shared[o].Opacity), 0, 255);
+                        changed[i] = true;
+                    }
+                    var np = NewPath(group.Key);
+                    WriteTex(np, TexWriter.WriteBc7Changed(raw!, tex, px, w, h, changed) ?? TexWriter.WriteBc7(raw!, px, w, h, srgb: tex.Format.IsSrgb()));
+                    replace[group.Key] = np;
+                    foreach (var x in shared) { seeDone.Add(x); LogSeeThrough(x); }
+                }
+
+                foreach (var (x, myMask, myTexels) in isolated)
+                {
+                    var px = (byte[])origPx.Clone();
+                    var changed = new bool[w * h];
+                    if (myTexels > 0)
+                    {
+                        Dilate(myMask, null, w, h, 4);
+                        for (int i = 0; i < myMask.Length; i++)
+                        {
+                            if (myMask[i] != 0) continue;
+                            float a = x.Mdf.AlphaTest ? px[i * 4] : 255;
+                            px[i * 4] = (byte)Math.Clamp(MathF.Round(a * x.Opacity), 0, 255);
+                            changed[i] = true;
+                        }
+                    }
+                    else
+                    {
+                        for (int i = 0; i < myMask.Length; i++)
+                        {
+                            float a = x.Mdf.AlphaTest ? px[i * 4] : 255;
+                            px[i * 4] = (byte)Math.Clamp(MathF.Round(a * x.Opacity), 0, 255);
+                            changed[i] = true;
+                        }
+                    }
+                    var np = NewMaterialPath(group.Key, x.Part.Label, x.Mdf.Name);
+                    WriteTex(np, TexWriter.WriteBc7Changed(raw!, tex, px, w, h, changed) ?? TexWriter.WriteBc7(raw!, px, w, h, srgb: tex.Format.IsSrgb()));
+                    BindMaterialTex(x.Part, x.Mdf.Name, x.AtosType!, np);
                     seeDone.Add(x);
-                    Log(string.Format(Loc(x.Opacity <= 0.001f ? "{0}: hidden" : "{0}: see-through, {1:0}% opacity"), x.Mdf.Name, x.Opacity * 100));
+                    LogSeeThrough(x);
                 }
+            }
+
+            // 2b-iii. Materials without an ATOS slot (e.g. Eye, EyeTear, EyeTransparent, FakeAODecal): patched by float properties below
+            foreach (var x in seeThrough.Where(x => x.Atos is null))
+            {
+                seeDone.Add(x);
+                LogSeeThrough(x);
             }
 
             // 3. Material files of the parts with edits, pointing at the new textures (and with the skin values)
@@ -304,9 +449,72 @@ public static class RecolorExporter
             foreach (var part in edited.Select(e => e.Part).Concat(seeDone.Select(x => x.Part)).Concat(skinParts).Concat(usesRelocated).Distinct())
             {
                 var (data, n) = Mdf2Patcher.ReplaceTextures(vfs.ReadFile(part.MdfPath!)!, replace);
-                // See-through materials: alpha test on (the game's shader set has that variant for every character material)
-                var seeNames = seeDone.Where(x => x.Part == part).Select(x => x.Mdf.Name).ToHashSet();
-                if (seeNames.Count > 0) (data, _) = Mdf2Patcher.SetFlags(data, seeNames.Contains, AlphaTestFlag);
+                if (perMatReplace.TryGetValue(part, out var pmap) && pmap.Count > 0)
+                {
+                    var (pdata, pn) = Mdf2Patcher.ReplaceMaterialTextures(data, pmap);
+                    data = pdata;
+                    n += pn;
+                }
+                // See-through and hidden materials: flags + dissolve/alpha properties so standard cloth/body shaders
+                // actually dither smoothly in SF6 instead of doing a binary 50% hard cutoff, and 0% hides cleanly.
+                foreach (var x in seeDone.Where(s => s.Part == part))
+                {
+                    bool hidden = x.Opacity <= 0.001f;
+                    bool isExTrans = x.Mdf.ShaderType == 14;
+                    bool isSeeThrough = x.Mdf.ShaderPath.Contains("SeeThrough", StringComparison.OrdinalIgnoreCase);
+                    bool hasDissolve = x.Mdf.Properties.ContainsKey("AlphaTest_DissolveRate");
+                    bool hasAlphaRef = x.Mdf.Properties.ContainsKey("AlphaTestRef");
+
+                    uint flagsToSet = hidden
+                        ? (AlphaTestFlag | ShadowCastDisableFlag)
+                        : isExTrans ? 0u
+                        : (AlphaTestFlag | (x.Mat.Skin || x.Mat.Eye ? 0u : BaseTwoSideFlag));
+                    if (flagsToSet != 0) (data, _) = Mdf2Patcher.SetFlags(data, name => name == x.Mdf.Name, flagsToSet);
+
+                    (data, _) = Mdf2Patcher.SetFloats(data, name => name == x.Mdf.Name, (prop, old) =>
+                    {
+                        if (isExTrans)
+                        {
+                            if (prop.Equals("Glass_Alpha", StringComparison.OrdinalIgnoreCase)
+                                || prop.Equals("Glass_EdgeAlpha", StringComparison.OrdinalIgnoreCase))
+                                return old * x.Opacity;
+                            if (hidden)
+                            {
+                                if (prop.Equals("AlphaTestRef", StringComparison.OrdinalIgnoreCase)) return 0.5f;
+                                if (prop.Equals("AlphaTest_DissolveRate", StringComparison.OrdinalIgnoreCase)) return 0f;
+                            }
+                            return null;
+                        }
+                        if (isSeeThrough)
+                        {
+                            if (prop.Equals("SeeThrough_EdgeAlpha", StringComparison.OrdinalIgnoreCase)) return old * x.Opacity;
+                            return null;
+                        }
+                        if (x.Atos is not null)
+                        {
+                            if (prop.Equals("Glass_Alpha", StringComparison.OrdinalIgnoreCase)
+                                || prop.Equals("Glass_EdgeAlpha", StringComparison.OrdinalIgnoreCase))
+                                return old * x.Opacity;
+                            if (hidden)
+                            {
+                                if (prop.Equals("AlphaTestRef", StringComparison.OrdinalIgnoreCase)) return 0.5f;
+                                if (prop.Equals("AlphaTest_DissolveRate", StringComparison.OrdinalIgnoreCase)) return 0f;
+                            }
+                            else if (hasDissolve && hasAlphaRef)
+                            {
+                                if (prop.Equals("AlphaTestRef", StringComparison.OrdinalIgnoreCase)) return 0.004f;
+                                if (prop.Equals("AlphaTest_DissolveRate", StringComparison.OrdinalIgnoreCase)) return 0.996f;
+                            }
+                            return null;
+                        }
+                        if (prop.Equals("EyeTear_Alpha", StringComparison.OrdinalIgnoreCase)
+                            || prop.Equals("Transparent", StringComparison.OrdinalIgnoreCase)
+                            || prop.Equals("AlphaValue", StringComparison.OrdinalIgnoreCase))
+                            return old * x.Opacity;
+                        if (hidden && prop.Equals("AlphaOffset", StringComparison.OrdinalIgnoreCase)) return 0f;
+                        return null;
+                    });
+                }
                 if (skin is not null)
                 {
                     var skinNames = part.Materials.Where(m => m.Skin).Select(m => m.Name).ToHashSet();

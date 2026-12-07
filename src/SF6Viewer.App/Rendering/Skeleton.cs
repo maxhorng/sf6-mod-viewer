@@ -847,7 +847,14 @@ public sealed partial class Skeleton
     private int _havokNearHeadSet = -1;     // the same without the arm and leg capsules, for particles on the head
     private bool[] _havokNearHead = [];      // Havok particle that sits on the head (scalp, bun, top of a ponytail)
     private int _havokColSet = -1;          // body colliders used by Havok particles (the largest chain collision set)
+    private float[]?[] _havokColCap = [];   // per near-head Havok particle: bind-pose clearance cap per collider (prevents frame-1 kicks)
+    private bool[] _havokSheetMember = [];  // Havok particle belonging to a 2D hair sheet/curtain (thin surface vs 1D centerline ponytail)
+    private readonly List<ClothSheet> _havokSheets = [];   // lateral cohesion links for 2D Havok hair curtains / multi-strand tails
+    private const float HavokNearHeadColRadius = 0.012f;
+    private const float HavokSheetColRadius = 0.014f;
+    private const float HavokColRadius = 0.028f;
     private const float HavokMaxAngle = 60f * MathF.PI / 180f;
+    private static readonly Regex HeadAnchorName = new(@"^(C_)?Head($|_HJ)", RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private bool _simValid;
     private Vector3 _lastAnchor;
     private float _accum;
@@ -870,26 +877,107 @@ public sealed partial class Skeleton
         _jigGravity = new Vector3[n];
         _colSet = Enumerable.Repeat(-1, n).ToArray();
         _colliders.Clear();
+        _havokSheets.Clear();
+        _havokColCap = new float[]?[n];
+        _havokSheetMember = new bool[n];
         var simulated = new bool[n];
 
-        // Havok particles → chains grown from the anchor by distance
+        // Havok hair particles → strands grown outward from the anchor along the root→tip flow (never sideways across
+        // columns of a 2D hair curtain). Scalp roots directly on C_Head stay pinned to the skull so the hairline cannot
+        // slide over the crown onto the face; multi-column curtains also get soft lateral cohesion links.
         foreach (var (_, anchor, members, swings) in _havokGroups)
         {
-            if (!swings) continue;   // hats and other rigid props stay attached
-            var placed = new List<int> { anchor };
-            foreach (int m in members.OrderBy(m => Vector3.DistanceSquared(bindWorld[m].Translation, bindWorld[anchor].Translation)))
+            if (!swings || members.Count == 0) continue;   // hats and other rigid props stay attached
+            var anchorPos = bindWorld[anchor].Translation;
+            var distAnchor = new Dictionary<int, float>(members.Count);
+            foreach (int m in members) distAnchor[m] = Vector3.Distance(bindWorld[m].Translation, anchorPos);
+            var ordered = members.OrderBy(m => distAnchor[m]).ToList();
+            float minDa = distAnchor[ordered[0]];
+            bool headAnchor = HeadAnchorName.IsMatch(_names[anchor]);
+
+            var placedMembers = new List<int>(ordered.Count);
+            var pinned = new bool[n];
+            var upLinks = new List<(int child, int parent, float len)>();
+            foreach (int m in ordered)
             {
-                int best = anchor; float bd = float.MaxValue;
-                foreach (int p in placed)
+                var pm = bindWorld[m].Translation;
+                float dm = distAnchor[m];
+                // Prefer a parent genuinely closer to the anchor along the strand flow (rejects same-row sideways neighbors)
+                int best = -1; float bestScore = float.MaxValue; float bestDist = 0f;
+                foreach (int p in placedMembers)
                 {
-                    float d = Vector3.DistanceSquared(bindWorld[m].Translation, bindWorld[p].Translation);
-                    if (d < bd) { bd = d; best = p; }
+                    float dr = dm - distAnchor[p];
+                    if (dr < 0.025f) continue;
+                    float d = Vector3.Distance(pm, bindWorld[p].Translation);
+                    if (d > 0.25f || dr / d < 0.55f) continue;
+                    float score = d - dr * 0.25f;
+                    if (score < bestScore) { bestScore = score; best = p; bestDist = d; }
                 }
-                _effParent[m] = best;
-                _havok[m] = true;
-                _restLen[m] = MathF.Sqrt(bd);
-                placed.Add(m);
-                simulated[m] = true;
+                // Fallback for a mid-strand particle whose curve bends back slightly (never re-anchor a distant tip to the skull)
+                if (best < 0 && dm > minDa + 0.08f && placedMembers.Count > 0)
+                {
+                    foreach (int p in placedMembers)
+                    {
+                        float dr = dm - distAnchor[p];
+                        if (dr < 0.005f) continue;
+                        float d = Vector3.Distance(pm, bindWorld[p].Translation);
+                        if (d < bestScore) { bestScore = d; best = p; bestDist = d; }
+                    }
+                }
+                if (best >= 0)
+                {
+                    _effParent[m] = best;
+                    _havok[m] = true;
+                    _restLen[m] = bestDist;
+                    simulated[m] = true;
+                    upLinks.Add((m, best, bestDist));
+                }
+                else
+                {
+                    // True strand root attached to the anchor: pin to the skull when anchored on C_Head (or zero-length tie root)
+                    _effParent[m] = anchor;
+                    if (headAnchor || dm < 0.015f)
+                    {
+                        pinned[m] = true;
+                    }
+                    else
+                    {
+                        _havok[m] = true;
+                        _restLen[m] = dm;
+                        simulated[m] = true;
+                    }
+                }
+                placedMembers.Add(m);
+            }
+
+            // Soft lateral links between adjacent columns at the same depth from the anchor (keeps 2D hair sheets cohesive)
+            var sideLinks = new List<(int a, int b, float len)>();
+            var sideSeen = new HashSet<(int, int)>();
+            foreach (int a in placedMembers)
+            {
+                if (pinned[a]) continue;
+                var pa = bindWorld[a].Translation;
+                float da = distAnchor[a];
+                var neighbors = placedMembers
+                    .Where(b => b != a && !pinned[b] && _effParent[a] != b && _effParent[b] != a
+                                && MathF.Abs(distAnchor[b] - da) < 0.035f)
+                    .Select(b => (b, d: Vector3.Distance(pa, bindWorld[b].Translation)))
+                    .Where(t => t.d > 0.01f && t.d < 0.11f)
+                    .OrderBy(t => t.d).Take(2);
+                foreach (var (b, d) in neighbors)
+                {
+                    var key = a < b ? (a, b) : (b, a);
+                    if (sideSeen.Add(key)) sideLinks.Add((key.Item1, key.Item2, d));
+                }
+            }
+            if (sideLinks.Count > 0)
+            {
+                var sheetOrder = placedMembers.Where(m => _havok[m]).ToArray();
+                if (sheetOrder.Length > 0)
+                {
+                    foreach (int m in sheetOrder) _havokSheetMember[m] = true;
+                    _havokSheets.Add(new ClothSheet(sheetOrder, pinned, [.. upLinks], [.. sideLinks]));
+                }
             }
         }
 
@@ -1050,24 +1138,26 @@ public sealed partial class Skeleton
                 float r = Math.Clamp(dists[(int)(dists.Count * 0.65f)], 0.07f, 0.14f);
                 torsoCapsules.Add(new Collider(bones[k], bones[k + 1], Vector3.Zero, Vector3.Zero, r, r, false));
             }
-            // Upper-back / shoulder-girdle capsule across L_UpperArm ↔ R_UpperArm (anchored to C_Chest) so hair draped
-            // over the shoulder blades rests on top of the back instead of sinking in.
+            // Upper-back / shoulder-girdle capsule across the shoulder blades (L_UpperArm ↔ R_UpperArm, shifted 2.5 cm down onto
+            // the scapulae) so hair draped over the back rests on top of the shoulders instead of sinking in or ballooning up into the neck.
             if (anyHavok && _byName.TryGetValue("C_Chest", out int chb) && _byName.TryGetValue("L_UpperArm", out int lua) && _byName.TryGetValue("R_UpperArm", out int rua)
                 && Matrix4x4.Invert(bindWorld[chb], out var invCh))
             {
-                var pL = bindWorld[lua].Translation; var pR = bindWorld[rua].Translation;
-                float midZ = (pL.Z + pR.Z) * 0.5f;
+                var pL = bindWorld[lua].Translation - new Vector3(0f, 0.025f, 0f);
+                var pR = bindWorld[rua].Translation - new Vector3(0f, 0.025f, 0f);
+                float midY = (pL.Y + pR.Y) * 0.5f, midZ = (pL.Z + pR.Z) * 0.5f;
+                float minX = MathF.Min(pL.X, pR.X), maxX = MathF.Max(pL.X, pR.X);
                 var shDists = new List<float>();
                 foreach (var x in torsoSamples)
                 {
-                    if (x.Z >= midZ - 0.02f) continue;
+                    if (x.Z >= midZ - 0.02f || MathF.Abs(x.Y - midY) > 0.07f || x.X < minX || x.X > maxX) continue;
                     float d = DistToSegment(x, pL, pR);
-                    if (d > 0.03f && d < 0.22f) shDists.Add(d);
+                    if (d > 0.02f && d < 0.18f) shDists.Add(d);
                 }
                 if (shDists.Count >= 10)
                 {
                     shDists.Sort();
-                    float shR = Math.Clamp(shDists[(int)(shDists.Count * 0.70f)], 0.06f, 0.12f);
+                    float shR = Math.Clamp(shDists[(int)(shDists.Count * 0.65f)], 0.050f, 0.080f);
                     shoulderGirdle = new Collider(chb, chb, Vector3.Transform(pL, invCh), Vector3.Transform(pR, invCh), shR, shR, false);
                 }
             }
@@ -1124,9 +1214,9 @@ public sealed partial class Skeleton
                 body.Add(new Collider(hNeck, hHead, Vector3.Zero, Vector3.Zero, 0.055f, 0.055f, false));
                 body.Add(new Collider(hHead, hHead, new Vector3(0f, 0.07f, 0.01f), Vector3.Zero, 0.068f, 0.068f, true));
             }
-            // Particles on the head don't meet the arms: raised arms beside the head pushed them into the skull (Chun-Li 003's
-            // hair sank into her head in a jump with the arms up). The head isn't a collider, so nothing pushed them back out.
-            var nearHeadSet = new List<Collider>(body);
+            // Particles on the head don't meet the arms/legs (even those imported from .chain files): raised arms beside
+            // the head pushed them into the skull or flipped upper hair forward.
+            var nearHeadSet = body.Where(c => BoneRegion(c.Joint) == BodyRegion.Torso && BoneRegion(c.Pair) == BodyRegion.Torso).ToList();
             _havokNearHead = new bool[n];
             int head = new[] { "C_Head", "Head" }.Select(nm => _byName.TryGetValue(nm, out int b) ? b : -1).FirstOrDefault(b => b >= 0, -1);
             if (head < 0) head = Enumerable.Range(0, n).FirstOrDefault(i => _names[i].EndsWith("Head", StringComparison.OrdinalIgnoreCase) && !simBones.Contains(i), -1);
@@ -1144,6 +1234,39 @@ public sealed partial class Skeleton
             {
                 _colliders.Add(body); _havokColSet = _colliders.Count - 1;
                 _colliders.Add(nearHeadSet); _havokNearHeadSet = _colliders.Count - 1;
+            }
+            // Per-particle bind-pose collider clearance for near-head particles: if upper hair already sits closer than
+            // (r + HavokNearHeadColRadius) to a head/neck/shoulder collider in bind pose, cap that collider's push radius
+            // to the bind clearance so frame 1 never kicks upper hair off the skull while lower body colliders stay full-size.
+            for (int i = 0; i < n; i++)
+            {
+                if (!_havok[i] || _havokNearHead.Length <= i || !_havokNearHead[i]) continue;
+                int hset = _havokNearHeadSet >= 0 ? _havokNearHeadSet : _havokColSet;
+                if (hset < 0) continue;
+                var cols = _colliders[hset];
+                var pi = bindWorld[i].Translation;
+                float[]? caps = null;
+                for (int k = 0; k < cols.Count; k++)
+                {
+                    var c = cols[k];
+                    var a = Vector3.Transform(c.Pos, bindWorld[c.Joint]);
+                    float dist, r;
+                    if (c.Sphere) { dist = Vector3.Distance(pi, a); r = c.R0; }
+                    else
+                    {
+                        var b = Vector3.Transform(c.PairPos, bindWorld[c.Pair]);
+                        var ab = b - a;
+                        float t = ab.LengthSquared() > 1e-10f ? Math.Clamp(Vector3.Dot(pi - a, ab) / ab.LengthSquared(), 0f, 1f) : 0f;
+                        dist = Vector3.Distance(pi, a + ab * t);
+                        r = c.R0 + (c.R1 - c.R0) * t;
+                    }
+                    if (dist < r + HavokNearHeadColRadius)
+                    {
+                        if (caps is null) { caps = new float[cols.Count]; Array.Fill(caps, float.MaxValue); }
+                        caps[k] = MathF.Max(0f, dist - 0.002f);
+                    }
+                }
+                _havokColCap[i] = caps;
             }
         }
         // Clothes collide with the torso, pelvis (butt/hips), and legs as they are in this mesh (without arm capsules)
@@ -1290,18 +1413,27 @@ public sealed partial class Skeleton
                         if (pRigid.LengthSquared() > 1e-10f && pSim.LengthSquared() > 1e-10f)
                             refDir = Vector3.Transform(rigidDir, FromTo(pRigid, pSim));
                     }
-                    int hset = _havokNearHead.Length > i && _havokNearHead[i] && _havokNearHeadSet >= 0 ? _havokNearHeadSet : _havokColSet;
-                    bool blocked = hset >= 0 && IsObstructed(up, up + refDir, _colliders[hset], threshold: 0.025f);
+                    bool isNearHead = _havokNearHead.Length > i && _havokNearHead[i];
+                    int hset = isNearHead && _havokNearHeadSet >= 0 ? _havokNearHeadSet : _havokColSet;
+                    float hColR = isNearHead ? HavokNearHeadColRadius
+                                : _havokSheetMember.Length > i && _havokSheetMember[i] ? HavokSheetColRadius
+                                : HavokColRadius;
+                    var caps = _havokColCap.Length > i ? _havokColCap[i] : null;
+                    bool scalpRootSeg = !_havok[p] && _effParent[p] >= 0 && HeadAnchorName.IsMatch(_names[_effParent[p]]);
+                    bool blocked = hset >= 0 && IsObstructed(up, up + refDir, _colliders[hset], threshold: 0.025f, maxRadii: caps);
                     float baseHmax = Tune.HavokMax * MathF.PI / 180f * amount;
-                    float hmax = blocked ? MathF.Max(baseHmax, 135f * MathF.PI / 180f * amount) : baseHmax;
+                    // First segment leaving a pinned scalp root stays within its base cone so twisted stances don't roll
+                    // back-of-head hair over the shoulder onto the chest; lower segments can widen up to 95° around a backbend.
+                    float hmax = blocked && !scalpRootSeg ? MathF.Max(baseHmax, 95f * MathF.PI / 180f * amount) : baseHmax;
                     hmax = MathF.Min(hmax, MathF.PI);
-                    float pull = blocked ? 0f : Tune.HavokPull;
+                    float pull = blocked && !scalpRootSeg ? 0f : Tune.HavokPull;
                     var hn = _tail[i] + (_tail[i] - _prevTail[i]) * Tune.HavokKeep + (up + refDir - _tail[i]) * pull + new Vector3(0, -9.8f, 0) * gravityScale * dt2;
-                    if (hset >= 0) hn = CollideSegment(up, hn, 0.03f, _colliders[hset]);
+                    var colPush = Vector3.Zero;
+                    if (hset >= 0) { var pre = hn; hn = CollideSegment(up, hn, hColR, _colliders[hset], maxRadii: caps); colPush += hn - pre; }
                     var d = hn - up;
                     float hdl = d.Length();
                     if (hdl > 1e-6f) hn = up + d * (_restLen[i] / hdl);
-                    if (hset >= 0) hn = CollideSegment(up, hn, 0.03f, _colliders[hset]);
+                    if (hset >= 0) { var pre = hn; hn = CollideSegment(up, hn, hColR, _colliders[hset], maxRadii: caps); colPush += hn - pre; }
                     // Stay within a cone around the parent-relative direction, so a strand can't fold unnaturally through the body.
                     var hq = FromTo(refDir, hn - up);
                     float ha = 2f * MathF.Acos(Math.Clamp(hq.W, -1f, 1f));
@@ -1312,12 +1444,15 @@ public sealed partial class Skeleton
                         hn = up + Vector3.Transform(dirN, hq) * _restLen[i];
                         if (hset >= 0)
                         {
-                            hn = CollideSegment(up, hn, 0.03f, _colliders[hset]);
+                            var pre = hn;
+                            hn = CollideSegment(up, hn, hColR, _colliders[hset], maxRadii: caps);
+                            colPush += hn - pre;
                             var d2 = hn - up; float l2 = d2.Length();
                             if (l2 > 1e-6f) hn = up + d2 * (_restLen[i] / l2);
                         }
                     }
-                    _prevTail[i] = _tail[i];
+                    // Dampen collision pushout so hitting the shoulders/back slides smoothly instead of bouncing like a trampoline
+                    _prevTail[i] = _tail[i] + colPush * 0.7f;
                     _tail[i] = hn;
                 }
                 World[i] = rigid with { Translation = _tail[i] };
@@ -1401,6 +1536,53 @@ public sealed partial class Skeleton
             World[i] = World[i] * Matrix4x4.CreateTranslation(-head) * Matrix4x4.CreateFromQuaternion(q) * Matrix4x4.CreateTranslation(head);
         }
 
+        // Soft lateral cohesion for multi-column Havok hair curtains / thick ponytails
+        if (!reset && _havokSheets.Count > 0)
+        {
+            foreach (var sheet in _havokSheets)
+            {
+                var pre = sheet.Order.Select(m => _tail[m]).ToArray();
+                for (int iter = 0; iter < 2; iter++)
+                {
+                    foreach (var (a, b, len) in sheet.SideLinks)
+                    {
+                        var d = _tail[b] - _tail[a];
+                        float dl = d.Length();
+                        if (dl < 1e-6f) continue;
+                        var corr = d * ((dl - len) / dl) * 0.25f;
+                        _tail[a] += corr * 0.5f;
+                        _tail[b] -= corr * 0.5f;
+                    }
+                    foreach (var (ch, pa, len) in sheet.UpLinks)
+                    {
+                        var pPos = sheet.Pinned[pa] ? World[pa].Translation : _tail[pa];
+                        var d = _tail[ch] - pPos;
+                        float dl = d.Length();
+                        if (dl < 1e-6f) continue;
+                        var corr = d * ((dl - len) / dl);
+                        if (sheet.Pinned[pa]) _tail[ch] -= corr;
+                        else { _tail[ch] -= corr * 0.85f; _tail[pa] += corr * 0.15f; }
+                    }
+                    foreach (int m in sheet.Order)
+                    {
+                        bool mNearHead = _havokNearHead.Length > m && _havokNearHead[m];
+                        int hset = mNearHead && _havokNearHeadSet >= 0 ? _havokNearHeadSet : _havokColSet;
+                        if (hset < 0) continue;
+                        var caps = _havokColCap.Length > m ? _havokColCap[m] : null;
+                        int pa = _effParent[m];
+                        var upPos = pa >= 0 ? (_havok[pa] ? _tail[pa] : World[pa].Translation) : _tail[m];
+                        _tail[m] = CollideSegment(upPos, _tail[m], mNearHead ? HavokNearHeadColRadius : HavokSheetColRadius, _colliders[hset], maxRadii: caps);
+                    }
+                }
+                for (int k = 0; k < sheet.Order.Length; k++)
+                {
+                    int m = sheet.Order[k];
+                    _prevTail[m] += (_tail[m] - pre[k]) * 0.65f;
+                    World[m] = animated[m] with { Translation = _tail[m] };
+                }
+            }
+        }
+
         // Connected cloth-sheet PBD constraints (vertical hang + soft lateral cohesion + body/leg/floor collision)
         if (!reset && _clothSheets.Count > 0)
         {
@@ -1458,10 +1640,11 @@ public sealed partial class Skeleton
         }
     }
 
-    private Vector3 Collide(Vector3 p, float radius, List<Collider> set, float scale = 1f)
+    private Vector3 Collide(Vector3 p, float radius, List<Collider> set, float scale = 1f, float[]? maxRadii = null)
     {
-        foreach (var c in set)
+        for (int k = 0; k < set.Count; k++)
         {
+            var c = set[k];
             var a = Vector3.Transform(c.Pos, World[c.Joint]);
             Vector3 closest; float r;
             if (c.Sphere) { closest = a; r = c.R0; }
@@ -1475,6 +1658,7 @@ public sealed partial class Skeleton
             }
             var d = p - closest;
             float dist = d.Length(), min = r * scale + radius;
+            if (maxRadii is not null && k < maxRadii.Length && maxRadii[k] < min) min = maxRadii[k];
             if (dist < min && dist > 1e-6f) p = closest + d * (min / dist);
         }
         return p;
@@ -1485,10 +1669,11 @@ public sealed partial class Skeleton
     /// segment can't cut straight through the neck/chest when both endpoints sit just outside opposite sides.
     /// Skips the midpoint push for any collider that already contains head (prevents kicking scalp roots outward).
     /// </summary>
-    private Vector3 CollideSegment(Vector3 head, Vector3 tail, float radius, List<Collider> set, float scale = 1f)
+    private Vector3 CollideSegment(Vector3 head, Vector3 tail, float radius, List<Collider> set, float scale = 1f, float[]? maxRadii = null)
     {
-        foreach (var c in set)
+        for (int k = 0; k < set.Count; k++)
         {
+            var c = set[k];
             var a = Vector3.Transform(c.Pos, World[c.Joint]);
             var b = c.Sphere ? a : Vector3.Transform(c.PairPos, World[c.Pair]);
             var ab = b - a;
@@ -1504,26 +1689,29 @@ public sealed partial class Skeleton
             float rm = c.Sphere ? c.R0 : c.R0 + (c.R1 - c.R0) * tm;
             var d = mid - closest;
             float dist = d.Length(), min = rm * scale + radius;
+            if (maxRadii is not null && k < maxRadii.Length && maxRadii[k] < min) min = maxRadii[k];
             if (dist < min && dist > 1e-6f) tail += d * ((min - dist) / dist);
         }
-        return Collide(tail, radius, set, scale);
+        return Collide(tail, radius, set, scale, maxRadii);
     }
 
     /// <summary>True when the midpoint or endpoint of segment start→end penetrates deeper than threshold into any collider.</summary>
-    private bool IsObstructed(Vector3 start, Vector3 end, List<Collider> set, float scale = 1f, float threshold = 0.015f)
+    private bool IsObstructed(Vector3 start, Vector3 end, List<Collider> set, float scale = 1f, float threshold = 0.015f, float[]? maxRadii = null)
     {
         var mid = (start + end) * 0.5f;
-        foreach (var c in set)
+        for (int k = 0; k < set.Count; k++)
         {
+            var c = set[k];
+            float cap = maxRadii is not null && k < maxRadii.Length ? maxRadii[k] : float.MaxValue;
             var a = Vector3.Transform(c.Pos, World[c.Joint]);
             var b = c.Sphere ? a : Vector3.Transform(c.PairPos, World[c.Pair]);
             var ab = b - a;
             float abLenSq = ab.LengthSquared();
             float tm = !c.Sphere && abLenSq > 1e-10f ? Math.Clamp(Vector3.Dot(mid - a, ab) / abLenSq, 0f, 1f) : 0f;
-            float rm = (c.Sphere ? c.R0 : c.R0 + (c.R1 - c.R0) * tm) * scale;
+            float rm = MathF.Min((c.Sphere ? c.R0 : c.R0 + (c.R1 - c.R0) * tm) * scale, cap);
             if (Vector3.Distance(mid, a + ab * tm) < rm - threshold) return true;
             float te = !c.Sphere && abLenSq > 1e-10f ? Math.Clamp(Vector3.Dot(end - a, ab) / abLenSq, 0f, 1f) : 0f;
-            float re = (c.Sphere ? c.R0 : c.R0 + (c.R1 - c.R0) * te) * scale;
+            float re = MathF.Min((c.Sphere ? c.R0 : c.R0 + (c.R1 - c.R0) * te) * scale, cap);
             if (Vector3.Distance(end, a + ab * te) < re - threshold) return true;
         }
         return false;

@@ -272,13 +272,16 @@ public static class ModelLoader
                         return key;
                     }
 
-                    float alphaRef = m.Properties.TryGetValue("AlphaTestRef", out var ar) && ar.Length > 0 && ar[0] > 0 ? ar[0] : 0.5f;
+                    float? rawAlphaRef = m.Properties.TryGetValue("AlphaTestRef", out var ar) && ar.Length > 0 ? ar[0] : null;
+                    float alphaRef = rawAlphaRef is > 0 ? rawAlphaRef.Value : 0.5f;
+                    float dissolve = m.Properties.TryGetValue("AlphaTest_DissolveRate", out var dr) && dr.Length > 0 ? dr[0] : 0f;
                     // Transparent overlay materials (eye shadow, tear film) need alpha blending; hidden for now so they don't cover the eyes
                     bool hidden = m.ShaderPath.Contains("EyeTransparent", StringComparison.OrdinalIgnoreCase)
                                   || m.ShaderPath.Contains("EyeTear", StringComparison.OrdinalIgnoreCase);
                     string shader = Path.GetFileName(m.ShaderPath);
                     bool Has(string s) => shader.Contains(s, StringComparison.OrdinalIgnoreCase);
-                    var surface = Has("SeeThrough") ? SurfaceKind.Sheer
+                    bool ditherSheer = m.AlphaTest && dissolve >= 0.8f && (rawAlphaRef ?? 0.5f) <= 0.05f;
+                    var surface = Has("SeeThrough") || ditherSheer ? SurfaceKind.Sheer
                                 : Has("Glass") || Has("Tranparent") || Has("Transparent") ? SurfaceKind.Glass : SurfaceKind.Opaque;
                     // Holographic / metal shaders: use the material's Metallic value
                     float metallic = (Has("Holo") || Has("Metal") || surface == SurfaceKind.Glass)
