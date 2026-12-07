@@ -176,7 +176,10 @@ public sealed partial class GameFileSystem : IDisposable
         if (loc.Origin == FileOrigin.Loose) return true;
         if (_overlayPaks.Any(p => p.FilePath == loc.Container)) return true;
         var pak = _paks.FirstOrDefault(p => p.FilePath == loc.Container);
-        return pak is not null && pak.Entries.Count < ModPakMaxEntries && !Path.GetFileName(pak.FilePath).Equals("re_chunk_000.pak", StringComparison.OrdinalIgnoreCase);
+        if (pak is null) return false;
+        // Official DLC paks under dlc/ or pdlc/ are never mods (even small pdlc paks with < 3000 entries)
+        if (!string.Equals(Path.GetDirectoryName(pak.FilePath), GameRoot, StringComparison.OrdinalIgnoreCase)) return false;
+        return pak.Entries.Count < ModPakMaxEntries && !Path.GetFileName(pak.FilePath).Equals("re_chunk_000.pak", StringComparison.OrdinalIgnoreCase);
     }
 
     private const int ModPakMaxEntries = 3000;

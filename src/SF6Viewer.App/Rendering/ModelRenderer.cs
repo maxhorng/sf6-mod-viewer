@@ -459,17 +459,27 @@ public sealed unsafe class ModelRenderer : IDisposable
 
     private static readonly System.Text.RegularExpressions.Regex HeadwearMaterial =
         new(@"cap|hat|helmet|hood|bandana", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+    private static readonly System.Text.RegularExpressions.Regex OnStateMaterial =
+        new(@"(?<![A-Za-z])On(?=[A-Z_]|$)", System.Text.RegularExpressions.RegexOptions.Compiled);
+    private static readonly System.Text.RegularExpressions.Regex OffStateMaterial =
+        new(@"(?<![A-Za-z])Off(?=[A-Z_]|$)", System.Text.RegularExpressions.RegexOptions.Compiled);
 
     /// <summary>
     /// A hair mesh can hold several haircuts made of the same materials (Terry: one short enough to sit under his cap,
-    /// one without the cap). Only one is worn: the smallest when headwear is shown, otherwise the fullest.
+    /// one without the cap), or paired On/Off state haircuts (Yasmine: battle On vs select/win Off). Only one is worn:
+    /// the On state over Off, and among same-material styles the smallest when headwear is shown, otherwise the fullest.
     /// </summary>
     private static void PickHairStyle(GpuPart p, bool hatOn, Dictionary<int, HashSet<(int, int, int)>>? cells)
     {
         var styles = p.Groups.Where(g => g != 0 && !p.HiddenGroups.Contains(g))
             .Select(g => (g, mats: p.Draws.Where(d => d.group == g).Select(d => d.mat.Name).ToHashSet(), tris: p.Draws.Where(d => d.group == g).Sum(d => d.count) / 3))
             .ToList();
-        foreach (var same in styles.GroupBy(x => string.Join("|", x.mats.Order())).Where(x => x.Count() > 1))
+        bool hasOnState = styles.Any(x => x.mats.Count > 0 && x.mats.All(m => OnStateMaterial.IsMatch(m)));
+        if (hasOnState)
+            foreach (var x in styles)
+                if (x.mats.Count > 0 && x.mats.All(m => OffStateMaterial.IsMatch(m)))
+                    p.HiddenGroups.Add(x.g);
+        foreach (var same in styles.Where(x => !p.HiddenGroups.Contains(x.g)).GroupBy(x => string.Join("|", x.mats.Order())).Where(x => x.Count() > 1))
         {
             // Split into sets of groups sharing the same space; each set is one choice
             var left = same.ToList();

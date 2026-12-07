@@ -20,21 +20,61 @@ public sealed class PhysicsCapture
 
     /// <param name="prefix">Path up to "_header.txt", e.g. ...\take_20261206_183045</param>
     /// <param name="fighter">Object name prefix, e.g. esf004v00</param>
-    public static PhysicsCapture Load(string prefix, string fighter)
+    /// <param name="preferredBones">Optional skeleton bone names to disambiguate mirror matches or hidden clones.</param>
+    public static PhysicsCapture Load(string prefix, string fighter, IEnumerable<string>? preferredBones = null)
     {
         var cap = new PhysicsCapture();
         var objJoints = new Dictionary<int, List<string>>();
+        var objNames = new Dictionary<int, string>();
         foreach (var line in File.ReadLines(prefix + "_header.txt"))
         {
             var f = line.Split(' ');
-            if (f[0] == "O" && f[2].StartsWith(fighter, StringComparison.OrdinalIgnoreCase)) objJoints[int.Parse(f[1])] = [];
+            if (f[0] == "O" && f[2].StartsWith(fighter, StringComparison.OrdinalIgnoreCase))
+            {
+                int id = int.Parse(f[1]);
+                objJoints[id] = [];
+                objNames[id] = f[2];
+            }
             else if (f[0] == "J" && objJoints.TryGetValue(int.Parse(f[1]), out var list)) list.Add(f[3]);
         }
-        // Joint slot of each (object, joint): the first object with a name owns it
+
+        // Split into per-fighter instances when a mirror match or clone repeats object names (e.g. two esf013v00_00 or
+        // three esf028v00_00). Pick the instance that best matches preferredBones, preferring the later/active fighter on ties.
+        var instances = new List<List<int>>();
+        var curInst = new List<int>();
+        var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (int o in objJoints.Keys.OrderBy(k => k))
+        {
+            if (seenNames.Contains(objNames[o]) && curInst.Count > 0)
+            {
+                instances.Add(curInst);
+                curInst = [];
+                seenNames.Clear();
+            }
+            curInst.Add(o);
+            seenNames.Add(objNames[o]);
+        }
+        if (curInst.Count > 0) instances.Add(curInst);
+
+        var prefSet = preferredBones is null ? null : new HashSet<string>(preferredBones, StringComparer.Ordinal);
+        List<int> chosen = instances.Count > 0 ? instances[^1] : [];
+        if (instances.Count > 1 && prefSet is not null)
+        {
+            // Keep the last instance among those achieving the highest bone-name overlap (later instance = active fighter over hidden clones)
+            int bestScore = -1;
+            foreach (var inst in instances)
+            {
+                int score = inst.SelectMany(o => objJoints[o]).Distinct(StringComparer.Ordinal).Count(prefSet.Contains);
+                if (score >= bestScore) { bestScore = score; chosen = inst; }
+            }
+        }
+
+        // Joint slot of each (object, joint) in the chosen instance: the first object with a name owns it
         var index = new Dictionary<string, int>();
         var slots = new Dictionary<int, int[]>();
-        foreach (var (o, names) in objJoints.OrderBy(kv => kv.Key))
+        foreach (int o in chosen)
         {
+            var names = objJoints[o];
             var s = new int[names.Count];
             for (int j = 0; j < names.Count; j++)
             {

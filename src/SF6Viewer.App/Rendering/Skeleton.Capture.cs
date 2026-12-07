@@ -13,9 +13,10 @@ public sealed partial class Skeleton
     /// </summary>
     public sealed class PhysTune
     {
-        public float DampScale = 1, DampAdd = 0.1f, SpringScale = 1, SpringAdd = 0.03f, GravScale = 0.5f, LimitScale = 0.5f, Carry = 0.7f;
+        public float DampScale = 1, DampAdd = 0.1f, SpringScale = 1, SpringAdd = 0f, GravScale = 0.5f, LimitScale = 0.5f, Carry = 0.7f;
         public float FrameTime = 0, SecondDampW = 0, RestBlend = 0, ColScale = 1;
-        public float HavokKeep = 0.85f, HavokPull = 0.006f, HavokMax = 60f, ClothKeep = 0.88f;
+        public float HavokKeep = 0.85f, HavokPull = 0.006f, HavokMax = 60f;
+        public float ClothKeep = 0.78f, ClothCarry = 0.55f, ClothPbdDamp = 0.65f;
         public float ColRadiusCap = 0.02f;   // below 0: the node's own radius
         public bool LimitToAnimated, CollideAfter, HavokGameColliders = true, HavokLimbs = true;
 

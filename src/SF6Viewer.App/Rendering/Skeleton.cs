@@ -79,12 +79,14 @@ public sealed partial class Skeleton
     private static readonly Regex ClothParticleName = new(@"sim|skirt|coat|cloth|suit|trau?ser|trouser|pant|inner|dress|cape|mantle|frill|robe|sode|hakama|apron",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
     private static readonly Regex Headwear = new(@"hat|cap\b|_cap|helmet|hood|glass|mask|goggle", RegexOptions.IgnoreCase | RegexOptions.Compiled);
-    private static readonly Regex LooseCloth = new(@"skirt|coat|cape|mantle|dress|frill|robe|apron|sode|flare|ribbon|tail|scarf|hakama|kimono|jacket",
+    private static readonly Regex LooseCloth = new(@"skirt|coat|cape|mantle|dress|frill|robe|apron|sode|flare|ribbon|tail|scarf|hakama|kimono|jacket|tare|suso",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
     // Body bones cloth particles can follow: (bone, the bone its segment runs to)
+    // C_Hip includes the lateral pelvic bridges to L/R_Thigh so waistbands and hip belts follow the pelvis instead of a swinging thigh.
     private static readonly (string from, string[] to)[] BodySegments =
     [
-        ("C_Hip", ["C_Spine1", "C_Spine"]), ("C_Spine1", ["C_Spine2"]), ("C_Spine2", ["C_Chest"]), ("C_Chest", ["C_Neck", "C_Neck1"]),
+        ("C_Hip", ["C_Spine1", "C_Spine"]), ("C_Hip", ["L_Thigh"]), ("C_Hip", ["R_Thigh"]),
+        ("C_Spine1", ["C_Spine2"]), ("C_Spine2", ["C_Chest"]), ("C_Chest", ["C_Neck", "C_Neck1"]),
         ("C_Neck", ["C_Head"]), ("C_Head", []),
         ("L_Thigh", ["L_Knee"]), ("L_Knee", ["L_Foot"]), ("L_Foot", ["L_Toe"]),
         ("R_Thigh", ["R_Knee"]), ("R_Knee", ["R_Foot"]), ("R_Foot", ["R_Toe"]),
@@ -99,6 +101,9 @@ public sealed partial class Skeleton
     private bool[] _cloth = [];
     private float[] _clothPull = [], _clothDev = [], _clothGrav = [];
     private int _clothColSet = -1;
+    // Connected PBD cloth sheets for flowing garments: top-to-bottom particles, vertical parent links, lateral sheet links
+    private sealed record ClothSheet(int[] Order, bool[] Pinned, (int child, int parent, float len)[] UpLinks, (int a, int b, float len)[] SideLinks);
+    private readonly List<ClothSheet> _clothSheets = [];
     // Per cloth particle: leg segments it must stay at least its rest distance from (a mod's robe over wide hips keeps
     // clear of the thighs and buttocks when a leg swings, which body-sized capsules alone don't catch)
     private (int a, int b, float d)[]?[] _clear = [];
@@ -240,7 +245,7 @@ public sealed partial class Skeleton
         if (groups.Count == 0) { SetupClothDrivers([], bindWorld); Finish(); BuildPhysics(); return; }
         var inSim = groups.SelectMany(g => g.members).ToHashSet();
         var regular = Enumerable.Range(0, _names.Count).Where(i => !inSim.Contains(i) && !IsSimulatedRoot(i)).ToList();
-        var clothGroups = new List<(List<int> members, bool loose)>();
+        var clothGroups = new List<(List<int> members, int anchor, bool loose)>();
         foreach (var (label, tops, members) in groups)
         {
             // Anchor: the regular bone that shares the most skin with the group (a ponytail's hair tie), else the
@@ -279,7 +284,7 @@ public sealed partial class Skeleton
             if (!hair && !headwear)
             {
                 // Clothes: follow the body bones they sit on, swing on top of that
-                clothGroups.Add((members, LooseCloth.IsMatch(label) || (mainMat is not null && LooseCloth.IsMatch(mainMat))));
+                clothGroups.Add((members, anchor, LooseCloth.IsMatch(label) || (mainMat is not null && LooseCloth.IsMatch(mainMat))));
                 if (Environment.GetEnvironmentVariable("SF6_DEBUG_SIM") is not null)
                     Console.WriteLine($"cloth group {label}: {members.Count} bones, material {mainMat}, loose {clothGroups[^1].loose}");
                 continue;
@@ -294,7 +299,28 @@ public sealed partial class Skeleton
         BuildPhysics();
     }
 
-    private void SetupClothDrivers(List<(List<int> members, bool loose)> clothGroups, Matrix4x4[] bindWorld)
+    private enum BodyRegion { Torso, LeftArm, RightArm, LeftLeg, RightLeg }
+
+    private static BodyRegion SegmentRegion(string name) => name switch
+    {
+        "L_Shoulder" or "L_UpperArm" or "L_ForeArm" or "L_Forearm" or "L_Hand" => BodyRegion.LeftArm,
+        "R_Shoulder" or "R_UpperArm" or "R_ForeArm" or "R_Forearm" or "R_Hand" => BodyRegion.RightArm,
+        "L_Thigh" or "L_Knee" or "L_Foot" => BodyRegion.LeftLeg,
+        "R_Thigh" or "R_Knee" or "R_Foot" => BodyRegion.RightLeg,
+        _ => BodyRegion.Torso,
+    };
+
+    private BodyRegion BoneRegion(int bone)
+    {
+        bool Under(params string[] roots) => roots.Any(r => _byName.TryGetValue(r, out int rb) && IsAncestor(rb, bone));
+        if (Under("L_Shoulder", "L_UpperArm")) return BodyRegion.LeftArm;
+        if (Under("R_Shoulder", "R_UpperArm")) return BodyRegion.RightArm;
+        if (Under("L_Thigh")) return BodyRegion.LeftLeg;
+        if (Under("R_Thigh")) return BodyRegion.RightLeg;
+        return BodyRegion.Torso;
+    }
+
+    private void SetupClothDrivers(List<(List<int> members, int anchor, bool loose)> clothGroups, Matrix4x4[] bindWorld)
     {
         int n = _names.Count;
         _drv = new (int, float, Vector3)[]?[n];
@@ -303,27 +329,167 @@ public sealed partial class Skeleton
         _cloth = new bool[n];
         _clothPull = new float[n]; _clothDev = new float[n]; _clothGrav = new float[n];
         _clear = new (int, int, float)[]?[n];
+        _clothSheets.Clear();
         if (clothGroups.Count == 0) return;
-        var legs = new List<(int a, int b)>();
-        foreach (var (la, lb) in new[] { ("L_Thigh", "L_Knee"), ("L_Knee", "L_Foot"), ("R_Thigh", "R_Knee"), ("R_Knee", "R_Foot") })
-            if (_byName.TryGetValue(la, out int ja) && _byName.TryGetValue(lb, out int jb)) legs.Add((ja, jb));
 
-        var segs = new List<(int bone, Vector3 a, Vector3 b)>();
+        // Measure actual leg capsules (excluding all cloth particles) so leg clearance protects close-fitting garments on
+        // thick/wide-hipped mods without turning a thigh into a 25 cm force field inside a wide bell skirt.
+        var allCloth = clothGroups.SelectMany(g => g.members).ToHashSet();
+        var legCaps = LimbCapsules(bindWorld, allCloth, [("L_Thigh", "L_Knee"), ("L_Knee", "L_Foot"), ("R_Thigh", "R_Knee"), ("R_Knee", "R_Foot")]);
+        var legs = new List<(int a, int b, float r0, float r1)>();
+        foreach (var (la, lb) in new[] { ("L_Thigh", "L_Knee"), ("L_Knee", "L_Foot"), ("R_Thigh", "R_Knee"), ("R_Knee", "R_Foot") })
+            if (_byName.TryGetValue(la, out int ja) && _byName.TryGetValue(lb, out int jb))
+            {
+                var cap = legCaps.FirstOrDefault(c => c.Joint == ja && c.Pair == jb);
+                float r0 = cap.R0 > 0 ? cap.R0 : 0.08f, r1 = cap.R1 > 0 ? cap.R1 : r0 * 0.85f;
+                legs.Add((ja, jb, r0, r1));
+            }
+
+        var segs = new List<(int bone, Vector3 a, Vector3 b, BodyRegion region, bool isThigh)>();
         foreach (var (from, to) in BodySegments)
         {
             if (!_byName.TryGetValue(from, out int fb)) continue;
             var a = bindWorld[fb].Translation;
             var b = a;
             foreach (var t in to) if (_byName.TryGetValue(t, out int tb)) { b = bindWorld[tb].Translation; break; }
-            segs.Add((fb, a, b));
+            segs.Add((fb, a, b, SegmentRegion(from), from is "L_Thigh" or "R_Thigh"));
         }
         if (segs.Count == 0) return;
 
-        foreach (var (members, loose) in clothGroups)
+        var armSegs = segs.Where(s => s.region is BodyRegion.LeftArm or BodyRegion.RightArm).ToList();
+        var armBones = armSegs.Select(s => s.bone).ToHashSet();
+        foreach (var nm in new[] { "L_Shoulder", "R_Shoulder", "L_Hand", "R_Hand" })
+            if (_byName.TryGetValue(nm, out int ab)) armBones.Add(ab);
+        var torsoXZ = _byName.TryGetValue("C_Hip", out int hipIdx)
+            ? new Vector2(bindWorld[hipIdx].Translation.X, bindWorld[hipIdx].Translation.Z)
+            : Vector2.Zero;
+
+        foreach (var (members, anchor, loose) in clothGroups)
+        {
+            // Never trust the Havok cloth root's skeleton parent to classify body regions: in RE Engine a single cloth
+            // root parented to L_ForeArm or R_Thigh routinely contains both sleeves + skirt or a full-waist jacket.
+            // Classify each particle individually by its own bind-pose proximity / shared skinning to the arms.
+            var isArm = new Dictionary<int, bool>(members.Count);
             foreach (int m in members)
             {
                 var x = bindWorld[m].Translation;
-                var near = segs.Select(sg => (sg.bone, d: DistToSegment(x, sg.a, sg.b), joint: sg.a))
+                float minArmD = armSegs.Count > 0 ? armSegs.Min(s => DistToSegment(x, s.a, s.b)) : float.MaxValue;
+                bool mSharesArm = _sharedSkin.Any(kv => kv.Value > 0.05f && kv.Key.Item1 == m && armBones.Contains(kv.Key.Item2));
+                isArm[m] = minArmD <= 0.16f || mSharesArm;
+            }
+
+            // Build connected cloth-sheet constraints only on non-arm torso/hip particles (never sleeves or shoulder capes).
+            var nonArm = members.Where(m => !isArm[m]).ToList();
+            float topY = members.Max(m => bindWorld[m].Translation.Y);
+            float nonArmTopY = nonArm.Count > 0 ? nonArm.Max(m => bindWorld[m].Translation.Y) : topY;
+            float nonArmMinY = nonArm.Count > 0 ? nonArm.Min(m => bindWorld[m].Translation.Y) : topY;
+            float nonArmSpanY = nonArmTopY - nonArmMinY;
+            float nonArmSpanXZ = 0f;
+            if (nonArm.Count >= 2)
+            {
+                float minX = nonArm.Min(m => bindWorld[m].Translation.X), maxX = nonArm.Max(m => bindWorld[m].Translation.X);
+                float minZ = nonArm.Min(m => bindWorld[m].Translation.Z), maxZ = nonArm.Max(m => bindWorld[m].Translation.Z);
+                nonArmSpanXZ = MathF.Sqrt((maxX - minX) * (maxX - minX) + (maxZ - minZ) * (maxZ - minZ));
+            }
+
+            // Vertical flowing sheet (long coats, dresses, loincloths, skirts >= 22 cm tall)
+            bool isVertSheet = nonArm.Count >= 6 && nonArmSpanY >= 0.22f;
+            // Small loose horizontal ribbon strand (e.g. back bow tails sticking horizontally out in bind pose)
+            bool isRibbonStrand = !isVertSheet && loose && nonArm.Count is >= 2 and <= 6 && nonArmSpanY < 0.12f && nonArmSpanXZ >= 0.10f;
+            bool hasSheet = isVertSheet || isRibbonStrand;
+
+            var upMap = new Dictionary<int, (int parent, float len)>();
+            var sideLinks = new List<(int a, int b, float len)>();
+            int[] sheetOrder = [];
+            if (isVertSheet)
+            {
+                sheetOrder = [.. nonArm.OrderByDescending(m => bindWorld[m].Translation.Y)];
+                // Each particle hangs from the nearest steeply-higher particle (dy/d >= 0.45 so sloped waistbands stay pinned)
+                foreach (int m in sheetOrder)
+                {
+                    var pm = bindWorld[m].Translation;
+                    int bestU = -1; float bestScore = float.MaxValue; float bestDist = 0f;
+                    foreach (int u in sheetOrder)
+                    {
+                        if (u == m) continue;
+                        var pu = bindWorld[u].Translation;
+                        float dy = pu.Y - pm.Y;
+                        if (dy < 0.02f) continue;
+                        float d = Vector3.Distance(pm, pu);
+                        if (d > 0.28f || dy / d < 0.45f) continue;
+                        float horiz = MathF.Sqrt(MathF.Max(0f, d * d - dy * dy));
+                        float score = d + horiz * 0.35f;
+                        if (score < bestScore) { bestScore = score; bestU = u; bestDist = d; }
+                    }
+                    if (bestU >= 0) upMap[m] = (bestU, bestDist);
+                }
+                var sideSeen = new HashSet<(int, int)>();
+                foreach (int m in sheetOrder)
+                {
+                    var pm = bindWorld[m].Translation;
+                    var rm = new Vector2(pm.X, pm.Z) - torsoXZ;
+                    float rml = rm.Length();
+                    var neighbors = sheetOrder
+                        .Where(s =>
+                        {
+                            if (s == m) return false;
+                            var ps = bindWorld[s].Translation;
+                            if (MathF.Abs(ps.Y - pm.Y) >= 0.045f) return false;
+                            var rs = new Vector2(ps.X, ps.Z) - torsoXZ;
+                            float rsl = rs.Length();
+                            if (rml > 0.03f && rsl > 0.03f && Vector2.Dot(rm, rs) / (rml * rsl) < 0.5f) return false;
+                            return true;
+                        })
+                        .Select(s => (s, d: Vector3.Distance(pm, bindWorld[s].Translation)))
+                        .Where(t => t.d > 0.01f && t.d < 0.14f)
+                        .OrderBy(t => t.d).Take(2);
+                    foreach (var (s, d) in neighbors)
+                    {
+                        var key = m < s ? (m, s) : (s, m);
+                        if (sideSeen.Add(key)) sideLinks.Add((key.Item1, key.Item2, d));
+                    }
+                }
+            }
+            else if (isRibbonStrand)
+            {
+                // Chain outward from the particle closest to the torso axis so horizontal bind ribbons droop under gravity
+                sheetOrder = [.. nonArm.OrderBy(m => (new Vector2(bindWorld[m].Translation.X, bindWorld[m].Translation.Z) - torsoXZ).LengthSquared())];
+                for (int idx = 1; idx < sheetOrder.Length; idx++)
+                {
+                    int m = sheetOrder[idx];
+                    var pm = bindWorld[m].Translation;
+                    int bestU = sheetOrder[0]; float bestD = Vector3.Distance(pm, bindWorld[bestU].Translation);
+                    for (int j = 1; j < idx; j++)
+                    {
+                        float d = Vector3.Distance(pm, bindWorld[sheetOrder[j]].Translation);
+                        if (d < bestD) { bestD = d; bestU = sheetOrder[j]; }
+                    }
+                    if (bestD > 1e-4f) upMap[m] = (bestU, bestD);
+                }
+            }
+            var sheetSet = sheetOrder.ToHashSet();
+
+            foreach (int m in members)
+            {
+                var x = bindWorld[m].Translation;
+                bool armP = isArm[m];
+                var validSegs = segs.Where(sg =>
+                {
+                    if (armP)
+                        return sg.region is BodyRegion.LeftArm or BodyRegion.RightArm || _names[sg.bone] is "C_Chest" or "C_Spine2" or "C_Neck";
+                    // Non-arm cloth: never grab A-pose forearms, and skip thigh/leg drivers for waist/torso particles above the thigh socket
+                    if (sg.region is BodyRegion.LeftArm or BodyRegion.RightArm) return false;
+                    if (sg.region is BodyRegion.LeftLeg or BodyRegion.RightLeg)
+                    {
+                        var ab = sg.b - sg.a;
+                        float lenSq = ab.LengthSquared();
+                        if (lenSq >= 1e-10f && Vector3.Dot(x - sg.a, ab) / lenSq < -0.02f) return false;
+                    }
+                    return true;
+                }).ToList();
+                if (validSegs.Count == 0) validSegs = segs;
+
+                var near = validSegs.Select(sg => (sg.bone, d: DistToSegment(x, sg.a, sg.b), joint: sg.a))
                                .GroupBy(t => t.bone).Select(g => g.MinBy(t => t.d))
                                .OrderBy(t => t.d).Take(3).ToList();
                 var w = near.Select(t => 1f / MathF.Pow(t.d * t.d + 1e-4f, 2f)).ToArray();
@@ -342,24 +508,63 @@ public sealed partial class Skeleton
                 _drvMain[m] = main;
                 Matrix4x4.Invert(bindWorld[main], out var invMain);
                 _drvOffset[m] = bindWorld[m] * invMain;
-                // How far it may swing grows with the distance from the joint it hangs on (a skirt hem more than its waistband)
-                float reach = MathF.Max(0.05f, near[0].d + Vector3.Distance(x, near[0].joint) * 0.5f);
+                float drop = MathF.Max(0f, (armP ? topY : nonArmTopY) - x.Y);
+                float reach = MathF.Max(0.05f, near[0].d * 0.55f + drop * 0.65f);
                 _cloth[m] = true;
                 var clear = new List<(int, int, float)>();
-                foreach (var (ja, jb) in legs)
-                {
-                    float d0 = DistToSegment(x, bindWorld[ja].Translation, bindWorld[jb].Translation);
-                    if (d0 < 0.25f) clear.Add((ja, jb, d0 + 0.012f));
-                }
+                if (!armP)
+                    foreach (var (ja, jb, r0, r1) in legs)
+                    {
+                        var pa = bindWorld[ja].Translation; var ab = bindWorld[jb].Translation - pa;
+                        float lenSq = ab.LengthSquared();
+                        if (lenSq < 1e-10f) continue;
+                        float tRaw = Vector3.Dot(x - pa, ab) / lenSq;
+                        if (tRaw < 0f || tRaw > 1.15f) continue;
+                        float tc = Math.Clamp(tRaw, 0f, 1f);
+                        float d0 = Vector3.Distance(x, pa + ab * tc);
+                        float limbR = r0 + (r1 - r0) * tc;
+                        if (d0 < 0.28f)
+                        {
+                            float clearR = MathF.Min(d0, limbR + 0.015f);
+                            if (clearR > 0.02f) clear.Add((ja, jb, clearR));
+                        }
+                    }
                 if (clear.Count > 0) _clear[m] = [.. clear];
-                if (loose) { _clothPull[m] = Math.Clamp(0.006f / reach, 0.02f, 0.12f); _clothDev[m] = MathF.Min(0.3f * reach, 0.15f); _clothGrav[m] = 0.5f; }
+                if (sheetSet.Contains(m))
+                {
+                    if (!upMap.ContainsKey(m))
+                    {
+                        // Top / root pinned edge of a flowing cloth sheet or ribbon strand
+                        _clothPull[m] = 0.45f; _clothDev[m] = 0.02f; _clothGrav[m] = 0.15f;
+                    }
+                    else if (isRibbonStrand)
+                    {
+                        _clothPull[m] = 0.01f; _clothDev[m] = 0.35f; _clothGrav[m] = 0.85f;
+                    }
+                    else
+                    {
+                        _clothPull[m] = Math.Clamp(0.008f / (0.06f + drop * 1.2f), 0.006f, 0.10f);
+                        _clothDev[m] = MathF.Max(0.15f, drop * 1.15f);
+                        _clothGrav[m] = nonArmSpanY >= 0.35f ? 0.9f : 0.55f;
+                    }
+                }
+                else if (loose) { _clothPull[m] = Math.Clamp(0.006f / reach, 0.02f, 0.14f); _clothDev[m] = MathF.Min(0.3f * reach, 0.15f); _clothGrav[m] = 0.5f; }
                 else { _clothPull[m] = 0.35f; _clothDev[m] = 0.012f; _clothGrav[m] = 0.2f; }
             }
+
+            if (hasSheet && upMap.Count > 0)
+            {
+                var pinned = new bool[n];
+                foreach (int m in sheetOrder) if (!upMap.ContainsKey(m)) pinned[m] = true;
+                var ups = sheetOrder.Where(upMap.ContainsKey).Select(m => (m, upMap[m].parent, upMap[m].len)).ToArray();
+                _clothSheets.Add(new ClothSheet(sheetOrder, pinned, ups, [.. sideLinks]));
+            }
+        }
     }
 
     /// <summary>
-    /// Capsules along limb bones, as thick as this mesh is there: the 35th percentile of how far the skinned vertices around
-    /// the middle of each segment sit from it (simulated bones' vertices left out).
+    /// Capsules along limb bones, as thick as this mesh is there: upper and lower half surface radii from the skinned
+    /// vertices of that limb segment (excluding other limbs, hanging chains, and simulated cloth/hair).
     /// </summary>
     private List<Collider> LimbCapsules(Matrix4x4[] bindWorld, HashSet<int> exclude, (string a, string b)[] segments)
     {
@@ -369,22 +574,33 @@ public sealed partial class Skeleton
             if (!_byName.TryGetValue(a, out int ja) || !_byName.TryGetValue(b, out int jb)) continue;
             var pa = bindWorld[ja].Translation; var pb = bindWorld[jb].Translation;
             var ab = pb - pa;
-            var dists = new List<float>();
-            foreach (var (bone, samples) in _boneSamples)
+            float lenSq = MathF.Max(ab.LengthSquared(), 1e-10f);
+            var hi = new List<float>(); var lo = new List<float>();
+            void Collect(bool ownOnly, float maxD)
             {
-                if (exclude.Contains(bone)) continue;
-                foreach (var x in samples)
+                hi.Clear(); lo.Clear();
+                foreach (var (bone, samples) in _boneSamples)
                 {
-                    float t = Vector3.Dot(x - pa, ab) / MathF.Max(ab.LengthSquared(), 1e-10f);
-                    if (t < 0.1f || t > 0.9f) continue;
-                    float d = Vector3.Distance(x, pa + ab * t);
-                    if (d < 0.2f) dists.Add(d);
+                    if (exclude.Contains(bone)) continue;
+                    if (ownOnly && !(bone == ja || (IsAncestor(ja, bone) && !IsAncestor(jb, bone)))) continue;
+                    foreach (var x in samples)
+                    {
+                        float t = Vector3.Dot(x - pa, ab) / lenSq;
+                        if (t < 0.08f || t > 0.92f) continue;
+                        float d = Vector3.Distance(x, pa + ab * t);
+                        if (d >= maxD) continue;
+                        (t < 0.5f ? hi : lo).Add(d);
+                    }
                 }
             }
-            if (dists.Count < 20) continue;
-            dists.Sort();
-            float r = dists[(int)(dists.Count * 0.35f)];
-            list.Add(new Collider(ja, jb, Vector3.Zero, Vector3.Zero, r, r * 0.85f, false));
+            Collect(ownOnly: true, maxD: 0.22f);
+            float pct = 0.65f;
+            if (hi.Count + lo.Count < 20) { Collect(ownOnly: false, maxD: 0.16f); pct = 0.35f; }
+            if (hi.Count + lo.Count < 20) continue;
+            hi.Sort(); lo.Sort();
+            float r0 = hi.Count >= 10 ? hi[(int)(hi.Count * pct)] : lo[(int)(lo.Count * pct)];
+            float r1 = lo.Count >= 10 ? lo[(int)(lo.Count * pct)] : r0 * 0.85f;
+            list.Add(new Collider(ja, jb, Vector3.Zero, Vector3.Zero, r0, r1, false));
         }
         return list;
     }
@@ -540,7 +756,7 @@ public sealed partial class Skeleton
     private int[] _tailChild = [];          // simulated bone → child whose position is the tail (-1: none)
     private float[] _colRadiusRaw = [], _damp2 = [];
     private float[] _spring = [], _damp = [], _maxAngle = [], _colRadius = [], _jiggleRange = [], _jigSpring = [], _follow = [];
-    private Vector3[] _gravity = [];        // m/s², already multiplied by the node's gravity coefficient
+    private Vector3[] _gravity = [], _jigGravity = []; // m/s², already multiplied by the node's gravity coefficient
     private int[] _colSet = [];             // index into _colliders sets (-1: no collision)
     private readonly List<List<Collider>> _colliders = [];
     private Vector3[] _tail = [], _prevTail = [], _jig = [], _prevJig = [], _prevTarget = [];
@@ -567,6 +783,7 @@ public sealed partial class Skeleton
         _tailChild = Enumerable.Repeat(-1, n).ToArray();
         _spring = new float[n]; _damp = new float[n]; _maxAngle = new float[n]; _colRadius = new float[n]; _jiggleRange = new float[n]; _jigSpring = new float[n]; _follow = new float[n]; _colRadiusRaw = new float[n]; _damp2 = new float[n];
         _gravity = new Vector3[n];
+        _jigGravity = new Vector3[n];
         _colSet = Enumerable.Repeat(-1, n).ToArray();
         _colliders.Clear();
         var simulated = new bool[n];
@@ -629,22 +846,28 @@ public sealed partial class Skeleton
                         int b = bones[k];
                         if (node.Jiggle is { } jg)
                         {
-                            // Jiggle: the bone itself wobbles inside a small range around its animated position, and it also
-                            // swings toward its end node within the node's angle limit. Jiggle mods mostly raise that limit
-                            // (bust 5° → 25°) and the setting's spring/damping, so those drive the swing.
+                            // Jiggle: the bone itself wobbles inside a small range around its animated position.
+                            // On a small-angle 2-node jiggle bone (bust, thigh, hip: limit <= 25 deg), it swings gently with jiggle gravity.
+                            // On longer chains (> 2 nodes) or wide-swinging accessories (limit > 25 deg) whose root has a small
+                            // positional jiggle, the segment still swings as a normal chain with full gravity, spring, and collision.
                             simulated[b] = true;
                             _jiggleRange[b] = MathF.Max(jg.Range.X, MathF.Max(jg.Range.Y, jg.Range.Z));
-                            _gravity[b] = grav * jg.GravityCoef;
+                            _jigGravity[b] = grav * jg.GravityCoef;
                             _damp[b] = Math.Clamp(st?.Damping ?? 0.1f, 0.02f, 0.9f);
                             _jigSpring[b] = MathF.Max(st?.SpringForce ?? 0, 0.15f);
                             if (k == bones.Count - 1) continue;
-                            _tailChild[b] = bones[k + 1];
-                            // A little spring even at 0, so the swing settles back instead of resting at the limit
-                            _spring[b] = Math.Clamp(st?.SpringForce ?? 0f, 0.03f, 1f);
-                            float jl = node.AngleLimitRad;
-                            _maxAngle[b] = jl > 1e-4f ? MathF.Min(jl, MathF.PI * 0.75f) : 10f * MathF.PI / 180f;
-                            _colSet[b] = -1;
-                            continue;
+                            var segGrav = grav * g.Nodes[k + 1].GravityCoef;
+                            if (bones.Count <= 2 && (node.AngleLimitRad <= 25f * MathF.PI / 180f || segGrav.Length() < 4f))
+                            {
+                                _gravity[b] = _jigGravity[b];
+                                _tailChild[b] = bones[k + 1];
+                                // A little spring even at 0, so the swing settles back instead of resting at the limit
+                                _spring[b] = Math.Clamp(st?.SpringForce ?? 0f, 0.03f, 1f);
+                                float jl = node.AngleLimitRad;
+                                _maxAngle[b] = jl > 1e-4f ? MathF.Min(jl, MathF.PI * 0.75f) : 10f * MathF.PI / 180f;
+                                _colSet[b] = -1;
+                                continue;
+                            }
                         }
                         if (k == bones.Count - 1) continue;            // the tip node has no segment of its own
                         simulated[b] = true;
@@ -692,43 +915,107 @@ public sealed partial class Skeleton
             }
         }
 
-        // Hair particles collide with the torso as this mesh actually is (mods change body shapes; the game's capsules fit the
-        // stock body): capsules along hip → spine → chest → neck, radius from the skinned vertices around each segment
-        _havokColSet = -1; _havokNearHeadSet = -1; _havokNearHead = [];
-        if (_havok.Any(h => h))
+        // Torso capsules from this mesh's own skinned vertices (hip → spine → chest → neck): shared by Havok hair and cloth.
+        // Deduplicate colocated spine bones (C_Hip == C_Spine1 on most SF6 rigs) and sample all non-simulated torso vertices so
+        // no gap ever forms across the mid/upper back.
+        var torsoCapsules = new List<Collider>();
+        Collider? shoulderGirdle = null;
+        bool anyHavok = _havok.Any(h => h), anyCloth = _cloth.Any(c => c);
+        if (anyHavok || anyCloth)
         {
-            var body = new List<Collider>();
+            var simSet = _havokGroups.Where(g => g.swings).SelectMany(g => g.members)
+                .Concat(Enumerable.Range(0, n).Where(i => i < _cloth.Length && _cloth[i])).ToHashSet();
+            var torsoSamples = new List<Vector3>();
+            foreach (var (bone, verts) in _boneSamples)
+            {
+                if (simSet.Contains(bone) || _tailChild[bone] >= 0 || _jiggleRange[bone] > 0) continue;
+                if (BoneRegion(bone) != BodyRegion.Torso) continue;
+                torsoSamples.AddRange(verts);
+            }
             string[] spine = ["C_Hip", "C_Spine1", "C_Spine2", "C_Chest", "C_Neck"];
-            var bones = spine.Select(nm => _byName.TryGetValue(nm, out int b) ? b : -1).Where(b => b >= 0).ToList();
-            var clothBones = _havokGroups.Where(g => !g.swings).SelectMany(g => g.members).ToList();
+            var bones = new List<int>();
+            foreach (var nm in spine)
+                if (_byName.TryGetValue(nm, out int b) && (bones.Count == 0 || Vector3.Distance(bindWorld[b].Translation, bindWorld[bones[^1]].Translation) >= 0.01f))
+                    bones.Add(b);
             for (int k = 0; k + 1 < bones.Count; k++)
             {
                 var a = bindWorld[bones[k]].Translation; var b = bindWorld[bones[k + 1]].Translation;
                 var ab = b - a;
-                // The segment's own vertices, plus clothes driven by rigid cloth groups (Terry's vest) around this segment
-                var samples = new List<Vector3>(_boneSamples.GetValueOrDefault(bones[k]) ?? []);
-                foreach (int cb in clothBones)
-                    if (_boneSamples.TryGetValue(cb, out var cs))
-                        foreach (var x in cs)
-                        {
-                            float t = ab.LengthSquared() > 1e-10f ? Vector3.Dot(x - a, ab) / ab.LengthSquared() : -1f;
-                            if (t >= 0f && t < 1f && Vector3.Distance(x, a + ab * t) < 0.3f) samples.Add(x);
-                        }
-                if (samples.Count < 20) continue;
-                // Radius = how far the back surface sits from the spine (hair lies on the back; torsos are wider than deep).
-                // Characters face +Z in bind pose.
+                float lenSq = MathF.Max(ab.LengthSquared(), 1e-10f);
                 var dists = new List<float>();
-                foreach (var x in samples)
+                foreach (var x in torsoSamples)
                 {
-                    float t = ab.LengthSquared() > 1e-10f ? Math.Clamp(Vector3.Dot(x - a, ab) / ab.LengthSquared(), 0f, 1f) : 0f;
-                    var off = x - (a + ab * t);
+                    float t = Vector3.Dot(x - a, ab) / lenSq;
+                    if (t < -0.05f || t > 1.05f) continue;
+                    var off = x - (a + ab * Math.Clamp(t, 0f, 1f));
                     float dl = off.Length();
-                    if (dl > 1e-4f && -off.Z / dl > 0.8f) dists.Add(dl);
+                    // Back and side ribcage surface (excludes deep front bust which gets its own front-chest capsule)
+                    if (dl > 0.02f && dl < 0.25f && off.Z <= 0.03f) dists.Add(dl);
                 }
                 if (dists.Count < 10) continue;
                 dists.Sort();
-                float r = dists[(int)(dists.Count * 0.6f)];
-                body.Add(new Collider(bones[k], bones[k + 1], Vector3.Zero, Vector3.Zero, r, r, false));
+                float r = Math.Clamp(dists[(int)(dists.Count * 0.65f)], 0.07f, 0.14f);
+                torsoCapsules.Add(new Collider(bones[k], bones[k + 1], Vector3.Zero, Vector3.Zero, r, r, false));
+            }
+            // Upper-back / shoulder-girdle capsule across L_UpperArm ↔ R_UpperArm (anchored to C_Chest) so hair draped
+            // over the shoulder blades rests on top of the back instead of sinking in.
+            if (anyHavok && _byName.TryGetValue("C_Chest", out int chb) && _byName.TryGetValue("L_UpperArm", out int lua) && _byName.TryGetValue("R_UpperArm", out int rua)
+                && Matrix4x4.Invert(bindWorld[chb], out var invCh))
+            {
+                var pL = bindWorld[lua].Translation; var pR = bindWorld[rua].Translation;
+                float midZ = (pL.Z + pR.Z) * 0.5f;
+                var shDists = new List<float>();
+                foreach (var x in torsoSamples)
+                {
+                    if (x.Z >= midZ - 0.02f) continue;
+                    float d = DistToSegment(x, pL, pR);
+                    if (d > 0.03f && d < 0.22f) shDists.Add(d);
+                }
+                if (shDists.Count >= 10)
+                {
+                    shDists.Sort();
+                    float shR = Math.Clamp(shDists[(int)(shDists.Count * 0.70f)], 0.06f, 0.12f);
+                    shoulderGirdle = new Collider(chb, chb, Vector3.Transform(pL, invCh), Vector3.Transform(pR, invCh), shR, shR, false);
+                }
+            }
+        }
+
+        // Hair particles collide with the torso as this mesh actually is (mods change body shapes; the game's capsules fit the
+        // stock body): capsules along hip → spine → chest → neck, shoulder-girdle, and front-chest/bust capsule
+        _havokColSet = -1; _havokNearHeadSet = -1; _havokNearHead = [];
+        if (anyHavok)
+        {
+            var body = new List<Collider>(torsoCapsules);
+            if (shoulderGirdle is { } sg) body.Add(sg);
+            if (_byName.TryGetValue("C_Chest", out int fch) && _byName.TryGetValue("C_Spine2", out int fsp2)
+                && Matrix4x4.Invert(bindWorld[fch], out var invFch))
+            {
+                var pCh = bindWorld[fch].Translation; var pSp2 = bindWorld[fsp2].Translation;
+                var frontVerts = new List<Vector3>();
+                foreach (var (bone, verts) in _boneSamples)
+                {
+                    if (BoneRegion(bone) != BodyRegion.Torso) continue;
+                    if (_havok[bone] || (bone < _cloth.Length && _cloth[bone])) continue;
+                    if (_names[bone].Contains("Head", StringComparison.OrdinalIgnoreCase) || _names[bone].Contains("Neck", StringComparison.OrdinalIgnoreCase)) continue;
+                    foreach (var v in verts)
+                        if (v.Y >= pSp2.Y - 0.03f && v.Y <= pCh.Y + 0.14f && v.Z > pCh.Z + 0.02f && MathF.Abs(v.X - pCh.X) < 0.22f)
+                            frontVerts.Add(v);
+                }
+                if (frontVerts.Count >= 20)
+                {
+                    var xs = frontVerts.Select(v => v.X).OrderBy(v => v).ToList();
+                    var ys = frontVerts.Select(v => v.Y).OrderBy(v => v).ToList();
+                    var zs = frontVerts.Select(v => v.Z).OrderBy(v => v).ToList();
+                    float cy = ys[(int)(ys.Count * 0.50f)];
+                    float maxZ = zs[(int)(zs.Count * 0.90f)];
+                    float halfW = Math.Clamp((xs[(int)(xs.Count * 0.92f)] - xs[(int)(xs.Count * 0.08f)]) * 0.5f, 0.08f, 0.18f);
+                    float r = Math.Clamp((maxZ - pCh.Z) * 0.58f, 0.06f, 0.11f);
+                    float endX = MathF.Max(0.02f, halfW - r * 0.65f);
+                    float cz = maxZ - r;
+                    var wL = new Vector3(pCh.X + endX, cy, cz);
+                    var wR = new Vector3(pCh.X - endX, cy, cz);
+                    body.Add(new Collider(fch, fch, Vector3.Transform(wL, invFch), Vector3.Transform(wR, invFch), r, r, false));
+                }
             }
             // Swinging hair also meets the arms and legs (Mai's ponytail swept through them), measured on this mesh like the
             // torso, and the body shapes the game's own physics files define for this costume
@@ -759,11 +1046,30 @@ public sealed partial class Skeleton
                 _colliders.Add(nearHeadSet); _havokNearHeadSet = _colliders.Count - 1;
             }
         }
-        // Clothes collide with the legs (and the torso capsules above): legs as they are in this mesh
+        // Clothes collide with the torso, pelvis (butt/hips), and legs as they are in this mesh (without arm capsules)
         _clothColSet = -1;
-        if (_cloth.Any(c => c))
+        if (anyCloth)
         {
-            var set = _havokColSet >= 0 ? new List<Collider>(_colliders[_havokColSet]) : [];
+            var set = new List<Collider>(torsoCapsules);
+            if (_byName.TryGetValue("C_Hip", out int hip) && _byName.TryGetValue("L_Thigh", out int lt) && _byName.TryGetValue("R_Thigh", out int rt)
+                && _boneSamples.TryGetValue(hip, out var hipVerts) && hipVerts.Count >= 20 && Matrix4x4.Invert(bindWorld[hip], out var invHip))
+            {
+                var pL = bindWorld[lt].Translation; var pR = bindWorld[rt].Translation;
+                var midZ = (pL.Z + pR.Z) * 0.5f;
+                var hipDists = new List<float>();
+                foreach (var x in hipVerts)
+                {
+                    if (x.Z >= midZ - 0.02f) continue;   // back/buttocks surface
+                    float d = DistToSegment(x, pL, pR);
+                    if (d > 0.03f && d < 0.25f) hipDists.Add(d);
+                }
+                if (hipDists.Count >= 10)
+                {
+                    hipDists.Sort();
+                    float pelvisR = Math.Clamp(hipDists[(int)(hipDists.Count * 0.70f)], 0.06f, 0.16f);
+                    set.Add(new Collider(hip, hip, Vector3.Transform(pL, invHip), Vector3.Transform(pR, invHip), pelvisR, pelvisR, false));
+                }
+            }
             var clothSet = Enumerable.Range(0, n).Where(i => _cloth[i]).ToHashSet();
             foreach (var c in LimbCapsules(bindWorld, clothSet, [("L_Thigh", "L_Knee"), ("L_Knee", "L_Foot"), ("R_Thigh", "R_Knee"), ("R_Knee", "R_Foot")]))
                 if (!set.Contains(c)) set.Add(c);
@@ -827,11 +1133,15 @@ public sealed partial class Skeleton
             int p = _effParent[i];
             if (_cloth.Length > i && _cloth[i])
             {
-                // Cloth particle: a damped spring around where the body bones put it, with gravity, kept out of the legs
+                // Cloth particle: a damped spring around where the body bones put it, carrying part of the body's motion,
+                // hanging under gravity, and kept out of the torso, pelvis, and legs
                 var goal = animated[i].Translation;
-                if (reset) _tail[i] = _prevTail[i] = goal;
+                if (reset) _tail[i] = _prevTail[i] = _prevTarget[i] = goal;
                 else
                 {
+                    var clothCarried = (goal - _prevTarget[i]) * Tune.ClothCarry;
+                    _prevTarget[i] = goal;
+                    _tail[i] += clothCarried; _prevTail[i] += clothCarried;
                     var cn = _tail[i] + (_tail[i] - _prevTail[i]) * Tune.ClothKeep + (goal - _tail[i]) * _clothPull[i]
                              + new Vector3(0, -9.8f, 0) * _clothGrav[i] * gravityScale * dt2;
                     var off = cn - goal;
@@ -878,6 +1188,12 @@ public sealed partial class Skeleton
                         hq = Quaternion.Slerp(Quaternion.Identity, hq, hmax / ha);
                         var dirN = rigidDir.LengthSquared() > 1e-12f ? Vector3.Normalize(rigidDir) : Vector3.UnitY;
                         hn = up + Vector3.Transform(dirN, hq) * _restLen[i];
+                        if (hset >= 0)
+                        {
+                            hn = Collide(hn, 0.03f, _colliders[hset]);
+                            var d2 = hn - up; float l2 = d2.Length();
+                            if (l2 > 1e-6f) hn = up + d2 * (_restLen[i] / l2);
+                        }
                     }
                     _prevTail[i] = _tail[i];
                     _tail[i] = hn;
@@ -893,7 +1209,7 @@ public sealed partial class Skeleton
                 if (reset) _jig[i] = _prevJig[i] = home;
                 else
                 {
-                    var next = _jig[i] + (_jig[i] - _prevJig[i]) * (1f - _damp[i]) + (home - _jig[i]) * _jigSpring[i] + _gravity[i] * gravityScale * dt2;
+                    var next = _jig[i] + (_jig[i] - _prevJig[i]) * (1f - _damp[i]) + (home - _jig[i]) * _jigSpring[i] + _jigGravity[i] * gravityScale * dt2;
                     var off = next - home;
                     float range = _jiggleRange[i] * amount, ol = off.Length();
                     if (ol > range) next = home + off * (range / ol);
@@ -949,6 +1265,62 @@ public sealed partial class Skeleton
             _prevTail[i] = _tail[i];
             _tail[i] = tail;
             World[i] = World[i] * Matrix4x4.CreateTranslation(-head) * Matrix4x4.CreateFromQuaternion(q) * Matrix4x4.CreateTranslation(head);
+        }
+
+        // Connected cloth-sheet PBD constraints (vertical hang + soft lateral cohesion + body/leg/floor collision)
+        if (!reset && _clothSheets.Count > 0)
+        {
+            float floorY = (World.Length > 0 ? World[0].Translation.Y : 0f) + 0.02f;
+            float pbdDamp = Tune.ClothPbdDamp;
+            foreach (var sheet in _clothSheets)
+            {
+                var pre = pbdDamp > 0f ? sheet.Order.Select(m => _tail[m]).ToArray() : null;
+                for (int iter = 0; iter < 3; iter++)
+                {
+                    foreach (var (ch, pa, len) in sheet.UpLinks)
+                    {
+                        var d = _tail[ch] - _tail[pa];
+                        float dl = d.Length();
+                        if (dl < 1e-6f) continue;
+                        var corr = d * ((dl - len) / dl);
+                        if (sheet.Pinned[pa]) _tail[ch] -= corr;
+                        else { _tail[ch] -= corr * 0.8f; _tail[pa] += corr * 0.2f; }
+                    }
+                    foreach (var (a, b, len) in sheet.SideLinks)
+                    {
+                        if (sheet.Pinned[a] && sheet.Pinned[b]) continue;
+                        var d = _tail[b] - _tail[a];
+                        float dl = d.Length();
+                        if (dl < 1e-6f) continue;
+                        var corr = d * ((dl - len) / dl) * 0.35f;
+                        if (sheet.Pinned[a]) _tail[b] -= corr;
+                        else if (sheet.Pinned[b]) _tail[a] += corr;
+                        else { _tail[a] += corr * 0.5f; _tail[b] -= corr * 0.5f; }
+                    }
+                    foreach (int m in sheet.Order)
+                    {
+                        var cn = _tail[m];
+                        if (_clothColSet >= 0) cn = Collide(cn, 0.01f, _colliders[_clothColSet]);
+                        if (_clear.Length > m && _clear[m] is { } clear)
+                            foreach (var (ja, jb, d0) in clear)
+                            {
+                                var a = World[ja].Translation; var ab = World[jb].Translation - a;
+                                float t = Math.Clamp(Vector3.Dot(cn - a, ab) / MathF.Max(ab.LengthSquared(), 1e-10f), 0f, 1f);
+                                var cp = a + ab * t; var dv = cn - cp; float dd = dv.Length();
+                                if (dd < d0 && dd > 1e-6f) cn = cp + dv * (d0 / dd);
+                            }
+                        if (cn.Y < floorY) cn.Y = floorY;
+                        _tail[m] = cn;
+                    }
+                }
+                if (pre is not null)
+                    for (int k = 0; k < sheet.Order.Length; k++)
+                    {
+                        int m = sheet.Order[k];
+                        _prevTail[m] += (_tail[m] - pre[k]) * pbdDamp;
+                    }
+                foreach (int m in sheet.Order) World[m] = animated[m] with { Translation = _tail[m] };
+            }
         }
     }
 

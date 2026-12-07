@@ -43,6 +43,14 @@ public static class RecolorExporter
     /// <summary>mdf2 material flag BaseAlphaTestEnable (every alpha-tested material of the game has it)</summary>
     private const uint AlphaTestFlag = 1u << 1;
 
+    /// <summary>
+    /// Slot swapping (moving a costume to another slot, e.g. C3 → C1) is only permitted when the costume's body mesh
+    /// comes from a third-party mod (imported .zip/folder, Fluffy loose files, or a mod .pak), never from the game's
+    /// official .pak archives. Same-slot recolors of official costumes remain allowed (they do not copy any .mesh).
+    /// </summary>
+    public static bool CanSwapSlot(GameFileSystem vfs, int character, int costume) =>
+        vfs.Locate(CostumeScanner.MeshPath(character, costume, 1)) is { } loc && vfs.IsModFile(loc);
+
     public static ExportResult Run(ExportRequest r, Action<string> progress)
     {
         var log = new List<string>();
@@ -51,6 +59,11 @@ public static class RecolorExporter
         {
             var vfs = r.Vfs;
             if (r.TargetCostume == r.Costume) r = r with { TargetCostume = null };
+            if (r.TargetCostume is not null && !CanSwapSlot(vfs, r.Character, r.Costume))
+            {
+                Log(Loc("Cannot move an official game costume to another slot. Slot swap is only available for third-party mods."));
+                return new(false, null, null, log);
+            }
             if (r.TargetCostume is not null) r = r with { IncludeModFiles = true };   // the new slot needs every file of the costume
             string slug = Slug(r.ModName);
             string modDir = Path.Combine(r.OutputFolder, SafeFolderName(r.ModName));

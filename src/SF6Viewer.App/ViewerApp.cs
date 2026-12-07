@@ -38,6 +38,7 @@ public sealed partial class ViewerApp : IDisposable
     private List<string> _warnings = [];
     private List<string> _errors = [];
     private readonly MaterialEditStore _edits;
+    private string? _activeModId;       // content fingerprint of the active mod on this costume (null = vanilla)
     private Vector3 _boundsMin, _boundsMax;
     private readonly PostProcess _post;
     private string _manualMeshInput;
@@ -187,8 +188,10 @@ public sealed partial class ViewerApp : IDisposable
         if (_settings.LastColor >= 0 && !_colors.Contains(_settings.LastColor))
             _settings.LastColor = _colors.Contains(1) ? 1 : _colors.Count > 0 ? _colors[0] : -1;
         var preset = _settings.LastColor >= 0 ? CostumeColorPreset.PresetPath(character, costume, _settings.LastColor) : null;
-        _model.Edits = _edits.For(MaterialEditStore.CostumeKey(character, costume));
-        StartLoad(CostumeScanner.Resolve(_vfs, character, costume), frame, preset);
+        var parts = CostumeScanner.Resolve(_vfs, character, costume);
+        _activeModId = MaterialEditStore.ModFingerprint(_vfs, parts);
+        _model.Edits = _edits.For(MaterialEditStore.CostumeKey(character, costume, _activeModId));
+        StartLoad(parts, frame, preset);
     }
 
     private void LoadManual(string input, bool frame)
@@ -199,6 +202,7 @@ public sealed partial class ViewerApp : IDisposable
         if (loc is null) { _status = Loc.F("File not found: {0}", vpath); return; }
         _settings.LastManualMesh = _manualMeshInput = vpath;
         _source = Source.Manual;
+        _activeModId = null;
         _model.Edits = null;
         StartLoad([new CostumePart(Path.GetFileName(vpath), vpath, loc)], frame);
     }
@@ -218,7 +222,7 @@ public sealed partial class ViewerApp : IDisposable
             : parts[0].MeshPath);
         _guardFrames = 0;
         var presetColors = presetPath is not null && _source == Source.Costume
-            ? _edits.PresetColors(_settings.LastCharacter, _settings.LastCostume, _settings.LastColor) : null;
+            ? _edits.PresetColors(_settings.LastCharacter, _settings.LastCostume, _settings.LastColor, _activeModId) : null;
         _loading = Task.Run(() => ModelLoader.Load(vfs, parts, gpuKeys, presetPath, presetColors: presetColors));
         _settings.Save();
     }
@@ -439,6 +443,22 @@ public sealed partial class ViewerApp : IDisposable
             ImGui.EndTabBar();
         }
         // Desktop pet: a big card always at the bottom of the panel (not in the editor window)
+        ImGui.TextColored(_activeModId is not null ? Theme.Mod : Theme.TextDim,
+            _activeModId is not null
+                ? Loc.F("Edits apply to this mod only ({0})", _activeModId)
+                : Loc.T("Edits apply to the vanilla costume"));
+        if (_activeModId is not null && !_edits.HasEdits(_settings.LastCharacter, _settings.LastCostume, _activeModId)
+            && _edits.HasEdits(_settings.LastCharacter, _settings.LastCostume, null))
+        {
+            if (ImGui.Button(Loc.T("Copy previous / vanilla edits to this mod") + "##copylegacy", new Vector2(-1, 0)))
+            {
+                _edits.CopyCostumeEdits(_settings.LastCharacter, _settings.LastCostume, null, _activeModId);
+                _edits.SaveIfChanged(force: true);
+                LoadCostume(_settings.LastCharacter, _settings.LastCostume, frame: false);
+                return;
+            }
+            Theme.HelpTip(Loc.T("Copies the saved edits from the vanilla/legacy slot into this mod so you can keep editing them here."));
+        }
         if (!EditorMode)
         {
             ImGui.SetCursorPosY(ImGui.GetWindowHeight() - ImGui.GetStyle().WindowPadding.Y - PetCardHeight);
@@ -447,6 +467,22 @@ public sealed partial class ViewerApp : IDisposable
         ImGui.End();
 
         DrawViewportOverlay(panelW);
+        ImGui.TextColored(_activeModId is not null ? Theme.Mod : Theme.TextDim,
+            _activeModId is not null
+                ? Loc.F("Edits apply to this mod only ({0})", _activeModId)
+                : Loc.T("Edits apply to the vanilla costume"));
+        if (_activeModId is not null && !_edits.HasEdits(_settings.LastCharacter, _settings.LastCostume, _activeModId)
+            && _edits.HasEdits(_settings.LastCharacter, _settings.LastCostume, null))
+        {
+            if (ImGui.Button(Loc.T("Copy previous / vanilla edits to this mod") + "##copylegacy", new Vector2(-1, 0)))
+            {
+                _edits.CopyCostumeEdits(_settings.LastCharacter, _settings.LastCostume, null, _activeModId);
+                _edits.SaveIfChanged(force: true);
+                LoadCostume(_settings.LastCharacter, _settings.LastCostume, frame: false);
+                return;
+            }
+            Theme.HelpTip(Loc.T("Copies the saved edits from the vanilla/legacy slot into this mod so you can keep editing them here."));
+        }
         if (!EditorMode) Updater.DrawPrompt(_settings);
         DrawCrashNotice();
     }
@@ -813,6 +849,22 @@ public sealed partial class ViewerApp : IDisposable
             ? "Paint the costume here, then export it in the Mod tab. Colors are remembered per costume."
             : "Try new colors on any part of the costume. Preview only: nothing is written to the game or to your mods. The colors are remembered per costume, and the desktop pet uses them too."));
         ImGui.PopTextWrapPos();
+        ImGui.TextColored(_activeModId is not null ? Theme.Mod : Theme.TextDim,
+            _activeModId is not null
+                ? Loc.F("Edits apply to this mod only ({0})", _activeModId)
+                : Loc.T("Edits apply to the vanilla costume"));
+        if (_activeModId is not null && !_edits.HasEdits(_settings.LastCharacter, _settings.LastCostume, _activeModId)
+            && _edits.HasEdits(_settings.LastCharacter, _settings.LastCostume, null))
+        {
+            if (ImGui.Button(Loc.T("Copy previous / vanilla edits to this mod") + "##copylegacy", new Vector2(-1, 0)))
+            {
+                _edits.CopyCostumeEdits(_settings.LastCharacter, _settings.LastCostume, null, _activeModId);
+                _edits.SaveIfChanged(force: true);
+                LoadCostume(_settings.LastCharacter, _settings.LastCostume, frame: false);
+                return;
+            }
+            Theme.HelpTip(Loc.T("Copies the saved edits from the vanilla/legacy slot into this mod so you can keep editing them here."));
+        }
         if (!EditorMode)
         {
             if (Theme.PrimaryButton(Loc.T("Open the mod editor (import / export a mod)") + "##openeditor", new Vector2(-1, 34))) LaunchEditor();
@@ -929,7 +981,7 @@ public sealed partial class ViewerApp : IDisposable
         _slotHover = null;
         if (_settings.LastColor < 0 || CurrentPreset() is not { } preset) return;
         int ch = _settings.LastCharacter, co = _settings.LastCostume, color = _settings.LastColor;
-        var slotEdits = _edits.For(MaterialEditStore.PresetKey(ch, co, color));
+        var slotEdits = _edits.For(MaterialEditStore.PresetKey(ch, co, color, _activeModId));
         var clusters = preset.Clusters.Where(c => c.Slots.Any(x => x.Enabled)).ToList();
         if (clusters.Count == 0) return;
         ImGui.SetNextItemOpen(slotEdits.Count > 0, ImGuiCond.Once);

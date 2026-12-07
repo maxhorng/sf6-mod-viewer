@@ -1,5 +1,10 @@
 using System.Numerics;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
+using SF6Viewer.Formats.Hashing;
+using SF6Viewer.Formats.Mdf;
+using SF6Viewer.Formats.Vfs;
 
 namespace SF6Viewer.App.Rendering;
 
@@ -94,28 +99,110 @@ public sealed class MaterialEditStore
         return s;
     }
 
-    public static string CostumeKey(int character, int costume) => $"esf{character:000}_{costume:000}";
+    /// <summary>
+    /// Key for one costume's edits. Vanilla uses "esf009_001"; a costume modified by a mod uses "esf009_001@&lt;hash&gt;"
+    /// so each mod keeps its own colors and transparency without leaking into vanilla or another mod when uninstalled.
+    /// </summary>
+    public static string CostumeKey(int character, int costume, string? modId = null) =>
+        string.IsNullOrEmpty(modId) ? $"esf{character:000}_{costume:000}" : $"esf{character:000}_{costume:000}@{modId}";
+
     public static string MaterialKey(string partLabel, string material) => $"{partLabel}|{material}";
+
     /// <summary>The edits of one color number of a costume: its color preset's slots ("type|material|slot" → R, G, B),
     /// written into that color's cmd_NNN.user.2 on export. Other color numbers keep their own colors.</summary>
-    public static string PresetKey(int character, int costume, int color) => $"esf{character:000}_{costume:000}_cmd_{color:000}";
+    public static string PresetKey(int character, int costume, int color, string? modId = null) =>
+        $"{CostumeKey(character, costume, modId)}_cmd_{color:000}";
+
+    /// <summary>
+    /// Stable content fingerprint (8 lowercase hex chars) of the mod files active on this costume's parts, or null when
+    /// the costume is completely vanilla. Identical whether the mod is installed loose in Fluffy, packed in a patch .pak,
+    /// or imported as a .zip in the editor, and unchanged across reinstalls or app updates.
+    /// </summary>
+    public static string? ModFingerprint(GameFileSystem vfs, IReadOnlyList<CostumePart> parts)
+    {
+        var modFiles = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var part in parts)
+        {
+            if (vfs.IsModFile(part.Location)) modFiles.Add(PathUtil.Normalize(part.MeshPath));
+            var mdfPath = part.MdfPath ?? Sf6Paths.MdfForMesh(part.MeshPath);
+            if (vfs.Locate(mdfPath) is { } mdfLoc && vfs.IsModFile(mdfLoc)) modFiles.Add(PathUtil.Normalize(mdfPath));
+        }
+        // Pure texture-swap mod (no .mesh or .mdf2 replaced): check ALBD textures referenced by the costume's .mdf2 files
+        if (modFiles.Count == 0)
+        {
+            foreach (var part in parts)
+            {
+                var mdfPath = part.MdfPath ?? Sf6Paths.MdfForMesh(part.MeshPath);
+                if (vfs.ReadFile(mdfPath) is not { } mdfBytes) continue;
+                try
+                {
+                    foreach (var mat in Mdf2File.Read(mdfBytes))
+                    {
+                        var tex = mat.FindTexture(["ALBD", "BaseMetalMap", "BaseDielectricMap"]);
+                        if (tex is null || tex.StartsWith("systems/rendering/", StringComparison.OrdinalIgnoreCase)) continue;
+                        if (Sf6Paths.ResolveTexture(vfs, tex) is { } tloc && vfs.IsModFile(tloc)) modFiles.Add(PathUtil.Normalize(tloc.Path));
+                    }
+                }
+                catch { }
+            }
+        }
+        if (modFiles.Count == 0) return null;
+
+        using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        foreach (var path in modFiles)
+        {
+            sha.AppendData(Encoding.UTF8.GetBytes(path));
+            sha.AppendData([0]);
+            if (vfs.ReadFile(path) is { } bytes) sha.AppendData(bytes);
+        }
+        return Convert.ToHexString(sha.GetHashAndReset(), 0, 4).ToLowerInvariant();
+    }
 
     /// <summary>The new slot colors (sRGB) of one color number, as <see cref="SF6Viewer.Formats.Rsz.CostumeColorPreset.Patch"/> takes them</summary>
-    public Dictionary<string, Vector3> PresetColors(int character, int costume, int color) =>
-        _all.TryGetValue(PresetKey(character, costume, color), out var d)
+    public Dictionary<string, Vector3> PresetColors(int character, int costume, int color, string? modId = null) =>
+        _all.TryGetValue(PresetKey(character, costume, color, modId), out var d)
             ? d.Where(kv => kv.Value.Enabled).ToDictionary(kv => kv.Key, kv => kv.Value.Srgb)
             : [];
 
     /// <summary>Every color number of a costume that has slot edits</summary>
-    public Dictionary<int, Dictionary<string, Vector3>> AllPresetColors(int character, int costume)
+    public Dictionary<int, Dictionary<string, Vector3>> AllPresetColors(int character, int costume, string? modId = null)
     {
         var result = new Dictionary<int, Dictionary<string, Vector3>>();
-        string prefix = $"esf{character:000}_{costume:000}_cmd_";
+        string prefix = $"{CostumeKey(character, costume, modId)}_cmd_";
         foreach (var key in _all.Keys)
             if (key.StartsWith(prefix, StringComparison.Ordinal) && int.TryParse(key[prefix.Length..], out int n)
-                && PresetColors(character, costume, n) is { Count: > 0 } c)
+                && PresetColors(character, costume, n, modId) is { Count: > 0 } c)
                 result[n] = c;
         return result;
+    }
+
+    /// <summary>Whether a costume (and optional mod scope) has any saved material or per-color preset edits.</summary>
+    public bool HasEdits(int character, int costume, string? modId = null)
+    {
+        if (_all.TryGetValue(CostumeKey(character, costume, modId), out var d) && d.Count > 0) return true;
+        string prefix = $"{CostumeKey(character, costume, modId)}_cmd_";
+        return _all.Any(kv => kv.Key.StartsWith(prefix, StringComparison.Ordinal) && kv.Value.Count > 0);
+    }
+
+    /// <summary>Copies material and per-color preset edits from one scope (e.g. legacy/vanilla) into another (e.g. a mod).</summary>
+    public void CopyCostumeEdits(int character, int costume, string? fromModId, string? toModId)
+    {
+        string srcKey = CostumeKey(character, costume, fromModId);
+        string dstKey = CostumeKey(character, costume, toModId);
+        if (srcKey == dstKey) return;
+        if (_all.TryGetValue(srcKey, out var src) && src.Count > 0)
+        {
+            var dst = For(dstKey);
+            foreach (var (k, v) in src) dst[k] = v.Clone();
+        }
+        string srcPrefix = $"{srcKey}_cmd_";
+        foreach (var key in _all.Keys.Where(k => k.StartsWith(srcPrefix, StringComparison.Ordinal)).ToList())
+        {
+            if (!int.TryParse(key[srcPrefix.Length..], out int color) || _all[key].Count == 0) continue;
+            var dst = For(PresetKey(character, costume, color, toModId));
+            foreach (var (k, v) in _all[key]) dst[k] = v.Clone();
+        }
+        MarkChanged();
     }
     /// <summary>The entry of a costume's edits that holds the skin shine and sweat (not a material)</summary>
     public const string SkinKey = "*skin";

@@ -106,7 +106,7 @@ public sealed partial class ViewerApp
         ImGui.PopTextWrapPos();
         int n = _model.Edits?.Count(e => e.Value.Enabled && e.Key != MaterialEditStore.SkinKey) ?? 0;
         bool skinOn = _model.Edits?.TryGetValue(MaterialEditStore.SkinKey, out var sk) == true && sk.Enabled;
-        n += _edits.AllPresetColors(_settings.LastCharacter, _settings.LastCostume).Sum(kv => kv.Value.Count);
+        n += _edits.AllPresetColors(_settings.LastCharacter, _settings.LastCostume, _activeModId).Sum(kv => kv.Value.Count);
         ImGui.TextUnformatted(Loc.F("{0} recolored materials on this costume", n));
         if (skinOn) ImGui.TextUnformatted(Loc.T("Skin shine / sweat: changed"));
 
@@ -133,21 +133,34 @@ public sealed partial class ViewerApp
         ImGui.SetNextItemWidth(-1);
         ImGui.Combo("##expfmt", ref _exportFormat, formats, formats.Length);
         Theme.HelpTip(Loc.T("Automatic: a .pak when the costume comes from a pak mod (loose files can't override a pak), otherwise a folder. A .pak always wins over other mods, since Fluffy installs it as the newest pak."));
-        // Costume slot: the mod can replace another of the fighter's slots (a slot swap)
+        // Costume slot: the mod can replace another of the fighter's slots (a slot swap).
+        // Restricted to third-party mods (body mesh not from official game .pak) so official DLC costumes cannot be extracted into free slots.
         int slotKey = _settings.LastCharacter * 1000 + _settings.LastCostume;
         if (_exportSlotFor != slotKey) { _exportSlot = -1; _exportSlotFor = slotKey; }
+        bool canSwapSlot = _source == Source.Costume && RecolorExporter.CanSwapSlot(_vfs, _settings.LastCharacter, _settings.LastCostume);
+        if (!canSwapSlot) _exportSlot = -1;
         var slots = _catalog.TryGetValue(_settings.LastCharacter, out var cl) ? cl.Where(c => c != _settings.LastCostume && c != 0).ToList() : [];
         string SlotName(int c) => c < 0 ? Loc.F("Same as now (costume {0})", _settings.LastCostume) : Loc.F("Costume {0}", c);
         Theme.Row(Loc.T("Costume slot"), 90);
         ImGui.SetNextItemWidth(-1);
+        ImGui.BeginDisabled(!canSwapSlot);
         if (ImGui.BeginCombo("##expslot", SlotName(_exportSlot)))
         {
             foreach (int c in new[] { -1 }.Concat(slots))
                 if (ImGui.Selectable(SlotName(c), _exportSlot == c)) _exportSlot = c;
             ImGui.EndCombo();
         }
-        Theme.HelpTip(Loc.T("Which costume this mod replaces in game. Another slot moves the whole costume there (meshes, materials, textures, physics chains, color presets); the original slot stays as it is."));
-        if (_exportSlot >= 0)
+        ImGui.EndDisabled();
+        Theme.HelpTip(Loc.T(canSwapSlot
+            ? "Which costume this mod replaces in game. Another slot moves the whole costume there (meshes, materials, textures, physics chains, color presets); the original slot stays as it is."
+            : "Slot swap is only available for third-party mods. Official game costumes from .pak cannot be moved to another slot (same-slot recolor is still available)."));
+        if (!canSwapSlot && _source == Source.Costume)
+        {
+            ImGui.PushTextWrapPos(0);
+            ImGui.TextColored(Theme.TextDim, Loc.T("Official costume (.pak): slot swap is disabled; same-slot recolor is available."));
+            ImGui.PopTextWrapPos();
+        }
+        else if (_exportSlot >= 0)
         {
             ImGui.PushTextWrapPos(0);
             ImGui.TextColored(Theme.TextDim, Loc.F("In game, costume {0} will show this costume. Always a complete mod.", _exportSlot));
@@ -222,7 +235,7 @@ public sealed partial class ViewerApp
         var preset = _settings.LastColor >= 0 ? CostumeColorPreset.PresetPath(_settings.LastCharacter, _settings.LastCostume, _settings.LastColor) : null;
         var req = new ExportRequest(_vfs, _settings.LastCharacter, _settings.LastCostume, preset, edits, _exportDir, _modName.Trim(),
             _modAuthor.Trim(), _modDesc.Trim(), screenshot, _includeImported, (ExportFormat)_exportFormat, _exportSlot >= 0 ? _exportSlot : null,
-            _edits.AllPresetColors(_settings.LastCharacter, _settings.LastCostume));
+            _edits.AllPresetColors(_settings.LastCharacter, _settings.LastCostume, _activeModId));
         lock (_exportLog) _exportLog.Clear();
         _lastExport = null;
         _edits.SaveIfChanged(force: true);

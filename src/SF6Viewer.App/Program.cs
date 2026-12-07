@@ -75,7 +75,7 @@ if (cli.Length >= 4 && cli[0] == "--physcmp")
     foreach (var p in m.Parts) if (p.Chain is not null) sk.Chains.Add(p.Chain);
     sk.AttachSimulatedBones();
     Console.WriteLine($"esf{ch:000} {co:000}: parts {string.Join(", ", m.Parts.Select(p => p.Label + (p.Chain is null ? "" : " (chain)")))}");
-    var cap = SF6Viewer.App.Rendering.PhysicsCapture.Load(cli[3], $"esf{ch:000}v00");
+    var cap = SF6Viewer.App.Rendering.PhysicsCapture.Load(cli[3], $"esf{ch:000}v00", sk.Names);
     float amount = Environment.GetEnvironmentVariable("SF6_PHYS_AMOUNT") is { } am ? float.Parse(am, System.Globalization.CultureInfo.InvariantCulture) : 1f;
     // SF6_SWEEP=file: one knob set per line (see Skeleton.PhysTune), one result line each
     if (Environment.GetEnvironmentVariable("SF6_SWEEP") is { } sweep)
@@ -116,7 +116,7 @@ if (cli.Length >= 2 && cli[0] == "--physfit")
         foreach (var p in m.Parts.OrderBy(p => p.Label.StartsWith("01") ? 0 : 1)) sk.Add(p.Mesh);
         foreach (var p in m.Parts) if (p.Chain is not null) sk.Chains.Add(p.Chain);
         sk.AttachSimulatedBones();
-        sets.Add(($"esf{ch:000} {co:000} {Path.GetFileName(f[2])}", sk, SF6Viewer.App.Rendering.PhysicsCapture.Load(f[2], $"esf{ch:000}v00")));
+        sets.Add(($"esf{ch:000} {co:000} {Path.GetFileName(f[2])}", sk, SF6Viewer.App.Rendering.PhysicsCapture.Load(f[2], $"esf{ch:000}v00", sk.Names)));
     }
     var knobs = (Environment.GetEnvironmentVariable("SF6_KNOBS") ?? "DampAdd:0.05:0:0.6,Carry:0.2:0:1,LimitScale:0.2:0.2:1.5,SpringAdd:0.02:0:0.3,GravScale:0.2:0:2,HavokKeep:0.05:0.3:0.99,HavokPull:0.01:0:0.3,HavokMax:15:10:120,ClothKeep:0.05:0.3:0.99")
         .Split(',').Select(k => k.Split(':')).Select(k => (k[0], float.Parse(k[1], System.Globalization.CultureInfo.InvariantCulture), float.Parse(k[2], System.Globalization.CultureInfo.InvariantCulture), float.Parse(k[3], System.Globalization.CultureInfo.InvariantCulture))).ToArray();
@@ -133,12 +133,15 @@ if (cli.Length >= 5 && cli[0] == "--export")
     if (Environment.GetEnvironmentVariable("SF6_OVERLAY") is { } ovl) vfs.SetOverlay(ovl.Split(';'));
     int ch = int.Parse(cli[1]), co = int.Parse(cli[2]), col = int.Parse(cli[3]);
     var store = SF6Viewer.App.Rendering.MaterialEditStore.Load(true);
-    var edits = store.For(SF6Viewer.App.Rendering.MaterialEditStore.CostumeKey(ch, co));
+    var parts = SF6Viewer.Formats.Vfs.CostumeScanner.Resolve(vfs, ch, co);
+    var modId = SF6Viewer.App.Rendering.MaterialEditStore.ModFingerprint(vfs, parts);
+    if (modId is not null && !store.HasEdits(ch, co, modId)) modId = null;
+    var edits = store.For(SF6Viewer.App.Rendering.MaterialEditStore.CostumeKey(ch, co, modId));
     var sw = System.Diagnostics.Stopwatch.StartNew();
     var res = SF6Viewer.App.Editing.RecolorExporter.Run(new(vfs, ch, co, col > 0 ? SF6Viewer.Formats.Rsz.CostumeColorPreset.PresetPath(ch, co, col) : null, edits,
         cli[4], cli.Length > 5 ? cli[5] : "Test Recolor", "tester", "", null, Environment.GetEnvironmentVariable("SF6_EXPORT_ONLY_RECOLOR") is null,
         Environment.GetEnvironmentVariable("SF6_EXPORT_FORMAT") switch { "pak" => SF6Viewer.App.Editing.ExportFormat.Pak, "folder" => SF6Viewer.App.Editing.ExportFormat.Folder, _ => SF6Viewer.App.Editing.ExportFormat.Auto },
-        Environment.GetEnvironmentVariable("SF6_EXPORT_SLOT") is { } slot ? int.Parse(slot) : null, store.AllPresetColors(ch, co)), s => Console.WriteLine($"[{sw.Elapsed.TotalSeconds:F1}s] {s}"));
+        Environment.GetEnvironmentVariable("SF6_EXPORT_SLOT") is { } slot ? int.Parse(slot) : null, store.AllPresetColors(ch, co, modId)), s => Console.WriteLine($"[{sw.Elapsed.TotalSeconds:F1}s] {s}"));
     Console.WriteLine(res.Ok ? $"OK {res.ModFolder}" : "FAILED");
     return;
 }
