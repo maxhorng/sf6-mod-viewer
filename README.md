@@ -18,8 +18,8 @@ A standalone 3D viewer for Street Fighter 6 costumes and mods. It reads the game
   - Click elsewhere and it attacks; hold W/S to walk.
   - Side-scrolling mode: A/D walk across the screen, W jumps, S crouches. Clicks give crouching or jumping attacks to match.
   - Drag to move it, right-drag to turn it, wheel to resize it.
-- **Recolor tab:** try new colors on any material (black, gold, metal, gloss...), preview only. Colors are remembered per costume and the desktop pet uses them too.
-- **Mod color editor** (separate window, from the Recolor tab): import a mod .zip or folder without installing it (or use a vanilla costume), recolor it (new color, tint or hue shift), set the skin's shine and sweat (body and face, not hair), make parts see-through or hide them (opacity), and export a mod for Fluffy Mod Manager, for the same costume slot or another one (a slot swap).
+- **Edit tab:** try new colors on any material (black, gold, metal, gloss...), preview only. Colors are remembered per costume and the desktop pet uses them too.
+- **Mod editor** (standalone launcher button in the main viewer, opens in a separate window): import a mod .zip or folder without installing it (with part filters for Body/Clothes, Hair, Head, and Color presets), recolor it (new color, tint or hue shift), set the skin's shine and sweat (body and face, not hair), make parts see-through or hide them (opacity), **fuse outfits** (combine body and clothing meshes from different mods/costumes with seam-safe inflate, XYZ offset, Auto Anti-Clipping, color preset baking, and chain/Havok cloth physics preservation), and export a mod for Fluffy Mod Manager.
 - **Per color number**: the Recolor tab's "Color N only" section changes the colors the game gives each part for one color number (its color preset); the other color numbers keep theirs. Exported into that color's preset file. Texture recolors still show in every color.
 - **Strict mode:** like the game, show no model when a file is broken or missing, and list why. Useful to find which mod breaks a character.
 - **F5 reload:** after you install or edit a mod, only the changed files are re-read.
@@ -51,13 +51,13 @@ dotnet run --project src/SF6Viewer.Cli -- paks "<game folder>"
 
 ### Building the release package
 
-The release zip is built from this repository with:
+The release zip is built from this repository with `tools/package_release.ps1` (which runs):
 
 ```
-dotnet publish src/SF6Viewer.App -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=false -o publish
+dotnet publish src/SF6Viewer.App -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=None -p:DebugSymbols=false -o publish
 ```
 
-Then `publish/SF6Viewer.App.exe` is renamed to `SF6ModViewer.exe` and zipped with `cimgui.dll`, `glfw3.dll` (native libraries from the Silk.NET / ImGui.NET NuGet packages), `LICENSE.txt` and `README.txt`. The executable is self-contained .NET and is not code-signed.
+Then `publish/SF6Viewer.App.exe` is renamed to `SF6ModViewer.exe` (with `cimgui.dll` and `glfw3.dll` from Silk.NET embedded for self-extraction) and zipped with `README.txt` (including the verbatim GPL-3.0 license text). The executable is self-contained .NET and is not code-signed.
 
 ### What the program does on your system
 
@@ -120,8 +120,8 @@ This is an unofficial fan-made tool. It is not affiliated with, endorsed by or s
   - 點其他地方它會出招，按住 W／S 可以前進、後退。
   - 橫向移動模式：A／D 在螢幕上左右走，W 跳、S 蹲。蹲下或跳起時點擊，會出蹲下攻擊或跳躍攻擊。
   - 可以拖曳移動、右鍵拖曳旋轉、滾輪調大小。
-- **調色分頁：** 替任何材質試新顏色（黑、金、金屬感、光澤…），只是預覽，不會改動遊戲或模組。顏色依服裝記住，桌寵也會套用。
-- **模組調色編輯器**（另開視窗，從調色分頁開啟）：不用安裝就能匯入模組 .zip 或資料夾（原版服裝也可以），換色（新顏色、染色或色相調整）、調整肌膚油光和汗水（身體和臉，不含頭髮），把部位變半透明或隱形（不透明度），再匯出成 Fluffy Mod Manager 用的模組，可以取代原本的服裝槽，也可以搬到別的服裝槽。
+- **編輯分頁：** 替任何材質試新顏色（黑、金、金屬感、光澤…），只是預覽，不會改動遊戲或模組。顏色依服裝記住，桌寵也會套用。
+- **模組編輯器**（主視窗左下獨立啟動按鈕，另開視窗）：不用安裝就能匯入模組 .zip 或資料夾（支援身體／衣服、頭髮、頭部、配色預設分件篩選），換色、調整肌膚油光與汗水、設定半透明／隱形，並支援**服裝融合**（將不同服裝或模組的身體與衣服合併，提供無縫膨脹、XYZ 位移、一鍵防破圖、自動烘焙配色與保留 chain／Havok 布料物理），再匯出成 Fluffy Mod Manager 模組。
 - **嚴格模式：** 像遊戲一樣，檔案壞掉或缺檔時不顯示模型，並列出原因，方便找出是哪個模組讓角色壞掉。
 - **F5 重新載入：** 裝好或改了模組，按一下就更新。
 - **介面語言：** 繁體中文和英文。

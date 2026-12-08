@@ -1,0 +1,132 @@
+﻿param(
+    [string]$Version = ""
+)
+
+$ErrorActionPreference = "Stop"
+$RepoRoot = Split-Path -Parent $PSScriptRoot
+$Csproj = Join-Path $RepoRoot "src\SF6Viewer.App\SF6Viewer.App.csproj"
+
+if (-not $Version) {
+    [xml]$proj = Get-Content $Csproj -Raw
+    $Version = $proj.Project.PropertyGroup.Version | Select-Object -First 1
+}
+if (-not $Version) { throw "Could not determine version from $Csproj" }
+
+$PublishDir = Join-Path $RepoRoot "publish"
+$ReleaseDir = Join-Path $RepoRoot "release\SF6ModViewer-v$Version-win-x64"
+$ZipPath    = Join-Path $RepoRoot "release\SF6ModViewer-v$Version-win-x64.zip"
+
+if (Test-Path $PublishDir) { Remove-Item $PublishDir -Recurse -Force }
+
+Write-Host "Publishing single-file self-extracting Release build (v$Version)..."
+dotnet publish $Csproj `
+    -c Release `
+    -r win-x64 `
+    --self-contained true `
+    -p:PublishSingleFile=true `
+    -p:IncludeNativeLibrariesForSelfExtract=true `
+    -p:DebugType=None `
+    -p:DebugSymbols=false `
+    -o $PublishDir
+if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE" }
+
+$PublishedExe = Join-Path $PublishDir "SF6Viewer.App.exe"
+if (-not (Test-Path $PublishedExe)) { throw "Expected $PublishedExe not found" }
+
+# Verify no loose native DLLs were left beside the exe
+$LooseDlls = Get-ChildItem $PublishDir -Filter "*.dll"
+if ($LooseDlls.Count -gt 0) {
+    throw "Unexpected loose DLLs in publish output: $($LooseDlls.Name -join ', ')"
+}
+
+if (Test-Path $ReleaseDir) { Remove-Item $ReleaseDir -Recurse -Force }
+New-Item -ItemType Directory -Path $ReleaseDir | Out-Null
+
+Copy-Item $PublishedExe (Join-Path $ReleaseDir "SF6ModViewer.exe")
+
+# Build README.txt with verbatim GPL-3.0 license appended so we comply with GPLv3
+# without shipping a standalone generic-hash LICENSE.txt that trips VirusTotal on Nexus.
+$ReadmeBody = @"
+SF6 Mod Viewer v$Version  -  https://github.com/maxhorng/sf6-mod-viewer
+=====================================================================
+
+[English]
+1. Unzip this folder anywhere (outside your Street Fighter 6 game folder).
+2. Run SF6ModViewer.exe (self-contained single-file portable executable; no .NET install needed).
+   The Street Fighter 6 folder is found automatically (or pick it in the Tools tab).
+3. If Windows shows "Windows protected your PC", click "More info" ->
+   "Run anyway" (the program is not code-signed; full source code is public on GitHub).
+
+Mouse: left drag = orbit, right drag = pan, wheel = zoom, F5 = reload.
+Desktop pet: the big blue button at the bottom left. Right-click the pet for
+its menu. "Side-scrolling mode" there: A/D walk left/right, W jump, S crouch,
+click anywhere else to attack. "Choose a motion / pose..." in the menu
+lists every motion: play one in a loop, or hold one frame as a fixed pose.
+
+Mod Editor (standalone button above Desktop Pet, or Edit tab):
+- Import a mod .zip or folder without installing it (with part filters for
+  Body/Clothes, Hair, Head, and Color presets), or edit a vanilla costume.
+- Edit colors, metal, gloss, skin shine and sweat, and opacity (see-through or 0% hidden).
+- Outfit Fusion (Fusion tab): combine body and clothing meshes from different
+  mods or costumes, with seam-safe inflate, XYZ offset, one-click Auto Anti-Clipping,
+  color preset baking, and chain / Havok cloth physics preservation.
+- Export for Fluffy Mod Manager ("Complete mod" or "Recolor only", folder or .pak).
+  "Color N only" changes only one color number's preset.
+
+Updates: at startup the program asks GitHub whether a newer version exists
+(turn it off in the Tools tab). "Update now" downloads it from GitHub, checks
+its SHA-256, replaces the program and restarts; your settings are kept.
+
+Links:
+- GitHub: https://github.com/maxhorng/sf6-mod-viewer
+- Discord: https://discord.gg/wFMcB7zFwX
+- Ko-fi: https://ko-fi.com/92liang
+- Frame Beat Trainer (SF6 rhythm combo trainer): https://github.com/maxhorng/Frame-Beat-Trainer
+
+This is an unofficial fan-made tool, not affiliated with Capcom.
+It contains no game files. Licensed under GPL-3.0 (see full license text below);
+source code: https://github.com/maxhorng/sf6-mod-viewer
+
+[中文]
+1. 把這個資料夾解壓到任何地方（請勿放在遊戲目錄內）。
+2. 執行 SF6ModViewer.exe（獨立單檔免安裝版，無需額外安裝 .NET）。
+   程式會自動找到快打旋風 6 的資料夾，找不到的話可以在「工具」分頁手動選擇。
+3. 如果 Windows 顯示「Windows 已保護您的電腦」，請按「其他資訊」→「仍要執行」。
+   出現這個訊息是因為程式沒有數位簽章，完整原始碼皆公開於 GitHub。
+
+滑鼠：左鍵拖曳旋轉、右鍵拖曳平移、滾輪縮放、F5 重新載入。
+桌寵模式：左下角的藍色大按鈕。在桌寵身上按右鍵可以打開選單，
+選單裡的「橫向移動模式」：A／D 左右走、W 跳、S 蹲，點其他地方攻擊。
+選單裡的「選擇動作／姿勢…」列出所有動作：可以重複播放，或停在一格當成固定姿勢。
+
+模組編輯器（左下獨立「模組編輯器」按鈕，或「編輯」分頁）：
+- 不用安裝就能匯入模組 .zip 或資料夾（支援身體／衣服、頭髮、頭部、配色預設分件篩選），
+  也可以直接編輯原版服裝。
+- 調整顏色、金屬感、光澤、肌膚油光和汗水，以及不透明度（半透明，0% 隱形）。
+- 服裝融合（「服裝融合」分頁）：將不同模組或服裝的身體與衣服合併，
+  支援無縫膨脹、XYZ 位移、一鍵防破圖、自動烘焙配色與保留 chain／Havok 布料物理。
+- 匯出成 Fluffy Mod Manager 模組（「完整模組」或「只有調色」，支援資料夾與 .pak）。
+  「只改顏色 N」只會修改該顏色編號的預設檔。
+
+更新：程式啟動時會到 GitHub 檢查有沒有新版本（可以在「工具」分頁關掉）。
+按「立即更新」會從 GitHub 下載、核對 SHA-256 後替換程式並重新啟動，設定都會保留。
+
+相關連結：
+- GitHub：https://github.com/maxhorng/sf6-mod-viewer
+- Discord 社群：https://discord.gg/wFMcB7zFwX
+- Ko-fi 贊助：https://ko-fi.com/92liang
+- Frame Beat Trainer（SF6 節奏連段練習器）：https://github.com/maxhorng/Frame-Beat-Trainer
+
+本工具是非官方的玩家自製工具，與 Capcom 無關，也不含任何遊戲檔案。
+以 GPL-3.0 授權（見下方完整授權條文），原始碼：https://github.com/maxhorng/sf6-mod-viewer
+"@
+$LicenseText = (Get-Content (Join-Path $RepoRoot "LICENSE") -Raw -Encoding UTF8).TrimEnd()
+
+$CombinedReadme = $ReadmeBody + "`r`n`r`n=====================================================================`r`nLICENSE (GNU GENERAL PUBLIC LICENSE Version 3)`r`n=====================================================================`r`n`r`n" + $LicenseText + "`r`n"
+[System.IO.File]::WriteAllText((Join-Path $ReleaseDir "README.txt"), $CombinedReadme, [System.Text.UTF8Encoding]::new($false))
+
+if (Test-Path $ZipPath) { Remove-Item $ZipPath -Force }
+Compress-Archive -Path $ReleaseDir -DestinationPath $ZipPath -CompressionLevel Optimal
+
+Write-Host "Packaged: $ZipPath"
+Get-ChildItem $ReleaseDir | Select-Object Name, Length | Format-Table -AutoSize

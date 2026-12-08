@@ -315,8 +315,10 @@ public static class ModelLoader
                                 : (slots is not null && slots[i].Weight > 0 ? slots[i] : srcSlots is not null && srcSlots[i].Weight > 0 ? srcSlots[i] : (ColorSlot?)null);
                             // Mod material files often set every CustomizeColor to pure white: a placeholder, and the preset's own
                             // (disabled) color is what the game shows (Mai 003: lips, brows, eye liner, robe). Skin tone (slot 0
-                            // of the face/body) is the exception: a disabled one is often a leftover (AKI's bright red)
-                            bool whitePlaceholder = (!skinMat || i > 0) && off is not null
+                            // of the face/body) also uses (1,1,1) as a mod placeholder, while disabled bright-red skin leftovers
+                            // (A.K.I. C1 cmd_001) must never be applied.
+                            bool redSkinLeftover = skinMat && i == 0 && off is { } ro && ro.Color.X > 0.85f && ro.Color.Y < 0.3f && ro.Color.Z < 0.3f;
+                            bool whitePlaceholder = (off is not null || (skinMat && i == 0))
                                 && m.Properties.TryGetValue($"CustomizeColor_{i}", out var wv) && wv.Length >= 3 && wv[0] > 0.99f && wv[1] > 0.99f && wv[2] > 0.99f;
                             // Preset colors are sRGB bytes; the shader multiplies in linear space (sRGB 0.73 = linear 0.5 = neutral).
                             // mdf2 CustomizeColor_N values are already linear (default 0.5).
@@ -332,7 +334,7 @@ public static class ModelLoader
                                 continue;
                             }
                             // A disabled slot's color still shows in game, below the material's own color
-                            if (off is { } o) { float w = EffectiveWeight(o); t[i] = new Vector4(ToLinear(o.Color), w); any |= w > 0; }
+                            if (off is { } o && !redSkinLeftover) { float w = EffectiveWeight(o); t[i] = new Vector4(ToLinear(o.Color), w); any |= w > 0; }
                         }
                         if (Has("Character_Body") && slots?[0].Enabled != true && srcSlots?[0].Enabled != true && baseSlots?[0].Enabled != true)
                         {

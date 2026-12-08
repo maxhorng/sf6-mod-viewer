@@ -1,0 +1,659 @@
+using System.Buffers.Binary;
+using System.Numerics;
+using System.Text.RegularExpressions;
+using SF6Viewer.App.Rendering;
+using SF6Viewer.Formats.Mdf;
+using SF6Viewer.Formats.Mesh;
+using SF6Viewer.Formats.Physics;
+using SF6Viewer.Formats.Rsz;
+using SF6Viewer.Formats.Vfs;
+
+namespace SF6Viewer.App.Editing;
+
+public enum FusionPhysicsMode
+{
+    AutoFollowClothes = 0,
+    UseSourceB = 1,
+    KeepSourceA = 2,
+}
+
+/// <summary>One material group inside a source part (01 Body or 02 Hair) available for Outfit Fusion.</summary>
+public sealed class FusionMaterialInfo
+{
+    public required int MaterialIndex { get; init; }
+    public required string Name { get; init; }
+    public required int TriangleCount { get; init; }
+    public required bool IsSkin { get; init; }
+    public required bool IsHair { get; init; }
+    public required List<int> SubMeshIndices { get; init; }
+}
+
+/// <summary>Loaded source part (mesh + raw mdf2 materials) from either Source A (current costume) or Source B (vanilla / 2nd mod).</summary>
+public sealed class FusionSourcePart
+{
+    public required int Character { get; init; }
+    public required int Costume { get; init; }
+    public required int PartNumber { get; init; }
+    public required string MeshPath { get; init; }
+    public required string MdfPath { get; init; }
+    public required MeshData Mesh { get; init; }
+    public required List<MdfRawMaterial> RawMaterials { get; init; }
+    public required bool IsOfficialMesh { get; init; }
+    public required List<FusionMaterialInfo> Materials { get; init; }
+}
+
+/// <summary>User's selection and deformation state for one material in Outfit Fusion.</summary>
+public sealed class FusionEntry
+{
+    public required bool IsSecondary { get; init; }
+    public required int MaterialIndex { get; init; }
+    public required string SourceName { get; init; }
+    public string OutputName { get; set; } = "";
+    public required int TriangleCount { get; init; }
+    public required bool IsSkin { get; init; }
+    public required bool IsHair { get; init; }
+    public bool Included { get; set; }
+    /// <summary>Marks this included material as part of the body surface that cloth Auto Anti-Clipping pushes away from.</summary>
+    public bool IsBodyCollider { get; set; }
+    public PieceDeformSettings Deform { get; } = new();
+    public int LastPushedVertices { get; set; }
+}
+
+public sealed record FusionBuildResult(
+    bool Ok,
+    Dictionary<string, byte[]> MemoryFiles,
+    int? RequiredExportSlot,
+    string? SlotLockError,
+    int TotalPushedVertices,
+    bool UsedSecondaryPhysics,
+    List<string> Warnings);
+
+/// <summary>
+/// Outfit Fusion (Stage 1): merges selected submeshes and materials from Source A (current costume / Mod 1)
+/// and Source B (vanilla costume or a second imported mod) into a single valid SF6 .mesh.230110883 + .mdf2.31,
+/// transferring Source B's color preset values into .mdf2 CustomizeColor_0..7, copying cloth/ribbon .chain.52 physics,
+/// applying seam-safe inflation and auto anti-clipping push-out, and isolating conflicting textures.
+/// </summary>
+public static class OutfitFusion
+{
+    private static readonly Regex SkinNameRegex = new(
+        @"body|skin|flesh|nipple|areola|genital|nail|arm|leg|hand|foot|torso|chest|butt",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex HairNameRegex = new(
+        @"hair|bangs|ponytail|braid|wig|eyebrow|eyelash",
+        RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    /// <summary>Loads one part (e.g. 1 = Body, 2 = Hair) from a VFS view for fusion.</summary>
+    public static FusionSourcePart? LoadPart(GameFileSystem vfs, int character, int costume, int partNumber, out string? error)
+    {
+        error = null;
+        string meshPath = CostumeScanner.MeshPath(character, costume, partNumber);
+        var meshLoc = vfs.Locate(meshPath);
+        if (meshLoc is null)
+        {
+            error = $"Missing mesh: {Path.GetFileName(meshPath)}";
+            return null;
+        }
+        var meshBytes = vfs.ReadFile(meshPath);
+        if (meshBytes is null)
+        {
+            error = $"Could not read mesh: {Path.GetFileName(meshPath)}";
+            return null;
+        }
+
+        string mdfPath = CostumeScanner.MdfPath(character, costume, partNumber);
+        byte[]? mdfBytes = vfs.ReadFile(mdfPath);
+        if (mdfBytes is null)
+        {
+            mdfPath = Sf6Paths.MdfForMesh(meshPath);
+            mdfBytes = vfs.ReadFile(mdfPath);
+        }
+        if (mdfBytes is null)
+        {
+            error = $"Missing material file: {Path.GetFileName(mdfPath)}";
+            return null;
+        }
+
+        MeshData mesh;
+        List<MdfRawMaterial> rawMats;
+        try
+        {
+            mesh = MeshFile.Read(meshBytes);
+            rawMats = Mdf2Writer.ReadRaw(mdfBytes);
+        }
+        catch (Exception ex)
+        {
+            error = ex.Message;
+            return null;
+        }
+
+        var rawByName = new Dictionary<string, MdfRawMaterial>(StringComparer.OrdinalIgnoreCase);
+        foreach (var rm in rawMats) rawByName.TryAdd(rm.Name, rm);
+
+        var items = new List<FusionMaterialInfo>();
+        for (int mi = 0; mi < mesh.MaterialNames.Count; mi++)
+        {
+            var subIndices = new List<int>();
+            int tris = 0;
+            for (int si = 0; si < mesh.SubMeshes.Count; si++)
+            {
+                if (mesh.SubMeshes[si].MaterialIndex != mi) continue;
+                subIndices.Add(si);
+                tris += mesh.SubMeshes[si].IndexCount / 3;
+            }
+            if (subIndices.Count == 0 || tris == 0) continue;
+
+            string matName = mesh.MaterialNames[mi];
+            var mdfMat = rawByName.GetValueOrDefault(matName);
+            bool isHair = DetectHair(matName, mdfMat);
+            bool isSkin = !isHair && DetectSkin(matName, mdfMat);
+            items.Add(new FusionMaterialInfo
+            {
+                MaterialIndex = mi,
+                Name = matName,
+                TriangleCount = tris,
+                IsSkin = isSkin,
+                IsHair = isHair,
+                SubMeshIndices = subIndices,
+            });
+        }
+
+        return new FusionSourcePart
+        {
+            Character = character,
+            Costume = costume,
+            PartNumber = partNumber,
+            MeshPath = meshPath,
+            MdfPath = mdfPath,
+            Mesh = mesh,
+            RawMaterials = rawMats,
+            IsOfficialMesh = !vfs.IsModFile(meshLoc),
+            Materials = items,
+        };
+    }
+
+    public static bool DetectHair(string matName, MdfRawMaterial? mdf)
+    {
+        if (mdf is not null && mdf.ShaderPath.Contains("Hair", StringComparison.OrdinalIgnoreCase))
+            return true;
+        return HairNameRegex.IsMatch(matName);
+    }
+
+    public static bool DetectSkin(string matName, MdfRawMaterial? mdf)
+    {
+        if (mdf is not null)
+        {
+            string sh = mdf.ShaderPath;
+            if (sh.Contains("Body", StringComparison.OrdinalIgnoreCase)
+                || sh.Contains("Skin", StringComparison.OrdinalIgnoreCase)
+                || sh.Contains("Face", StringComparison.OrdinalIgnoreCase))
+                return true;
+            if (sh.Contains("Cloth", StringComparison.OrdinalIgnoreCase)
+                || sh.Contains("Hair", StringComparison.OrdinalIgnoreCase)
+                || sh.Contains("Glass", StringComparison.OrdinalIgnoreCase))
+                return false;
+        }
+        return SkinNameRegex.IsMatch(matName);
+    }
+
+    /// <summary>Creates initial fusion entries with the default preset: Source A body/skin + Source B clothes (excluding hair).</summary>
+    public static List<FusionEntry> CreateDefaultEntries(FusionSourcePart sourceA, FusionSourcePart sourceB)
+    {
+        var entries = new List<FusionEntry>();
+        foreach (var m in sourceA.Materials)
+        {
+            entries.Add(new FusionEntry
+            {
+                IsSecondary = false,
+                MaterialIndex = m.MaterialIndex,
+                SourceName = m.Name,
+                TriangleCount = m.TriangleCount,
+                IsSkin = m.IsSkin,
+                IsHair = m.IsHair,
+                Included = m.IsSkin,
+                IsBodyCollider = m.IsSkin,
+            });
+        }
+        foreach (var m in sourceB.Materials)
+        {
+            bool autoInclude = sourceB.PartNumber == 2 ? true : (!m.IsSkin && !m.IsHair);
+            entries.Add(new FusionEntry
+            {
+                IsSecondary = true,
+                MaterialIndex = m.MaterialIndex,
+                SourceName = m.Name,
+                TriangleCount = m.TriangleCount,
+                IsSkin = m.IsSkin,
+                IsHair = m.IsHair,
+                Included = autoInclude,
+                IsBodyCollider = false,
+            });
+        }
+        AssignOutputNames(entries);
+        return entries;
+    }
+
+    public static void ApplyPresetBaseBodySecondaryClothes(List<FusionEntry> entries, int partNumber = 1)
+    {
+        foreach (var e in entries)
+        {
+            e.Included = e.IsSecondary ? (partNumber == 2 || (!e.IsSkin && !e.IsHair)) : e.IsSkin;
+            e.IsBodyCollider = !e.IsSecondary && e.IsSkin;
+        }
+        AssignOutputNames(entries);
+    }
+
+    public static void ApplyPresetSecondaryBodyBaseClothes(List<FusionEntry> entries, int partNumber = 1)
+    {
+        foreach (var e in entries)
+        {
+            e.Included = e.IsSecondary ? e.IsSkin : (partNumber == 2 || (!e.IsSkin && !e.IsHair));
+            e.IsBodyCollider = e.IsSecondary && e.IsSkin;
+        }
+        AssignOutputNames(entries);
+    }
+
+    public static void AssignOutputNames(List<FusionEntry> entries, HashSet<string>? reservedPresetNamesForCrossCostumeB = null)
+    {
+        var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        // Source A keeps original names first so color presets and saved edits continue matching
+        foreach (var e in entries.Where(x => !x.IsSecondary))
+        {
+            e.OutputName = MakeUnique(e.SourceName, used, "");
+            if (e.Included) used.Add(e.OutputName);
+        }
+        foreach (var e in entries.Where(x => x.IsSecondary))
+        {
+            bool clashesPreset = reservedPresetNamesForCrossCostumeB is not null && reservedPresetNamesForCrossCostumeB.Contains(e.SourceName);
+            string desired = clashesPreset ? e.SourceName + "_B" : e.SourceName;
+            string name = e.Included
+                ? MakeUnique(desired, used, "_B")
+                : (used.Contains(desired) ? desired + "_B" : desired);
+            e.OutputName = name;
+            if (e.Included) used.Add(name);
+        }
+    }
+
+    /// <summary>Builds the merged .mesh.230110883, .mdf2.31, physics .chain.52, and relocated Source B textures in memory.</summary>
+    public static FusionBuildResult Build(
+        GameFileSystem baseVfs,
+        GameFileSystem sourceBVfs,
+        int character,
+        int costume,
+        FusionSourcePart sourceA,
+        FusionSourcePart sourceB,
+        List<FusionEntry> entries,
+        int sourceBColor = 1,
+        FusionPhysicsMode physicsMode = FusionPhysicsMode.AutoFollowClothes)
+    {
+        var warnings = new List<string>();
+        var memoryFiles = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
+        var included = entries.Where(e => e.Included).ToList();
+        if (included.Count == 0)
+        {
+            warnings.Add("No materials selected for fusion.");
+            return new(false, memoryFiles, null, null, 0, false, warnings);
+        }
+
+        // Determine official-slot lock early so we know which costume slot this fusion will export to.
+        var officialCostumes = new HashSet<int>();
+        foreach (var entry in included)
+        {
+            var srcPart = entry.IsSecondary ? sourceB : sourceA;
+            if (srcPart.IsOfficialMesh) officialCostumes.Add(srcPart.Costume);
+        }
+        int? requiredExportSlot = null;
+        string? slotLockError = null;
+        if (officialCostumes.Count == 1)
+        {
+            requiredExportSlot = officialCostumes.First();
+        }
+        else if (officialCostumes.Count > 1)
+        {
+            var dlcSlots = officialCostumes.Where(c => c > 1).OrderBy(c => c).ToList();
+            if (dlcSlots.Count == 1)
+                requiredExportSlot = dlcSlots[0];
+            else if (dlcSlots.Count == 0)
+                requiredExportSlot = officialCostumes.Max();
+            else
+                slotLockError = $"Cannot export meshes combined from two different official DLC costumes (Costume {dlcSlots[0]} and Costume {dlcSlots[1]}).";
+        }
+        int effectiveExportSlot = requiredExportSlot ?? costume;
+
+        // Load Source A & Source B color presets so cross-costume / renamed Source B clothes keep their full colors
+        bool crossCostumePreview = sourceB.Costume != costume;
+        bool crossCostumeExport = sourceB.Costume != effectiveExportSlot;
+        var aPreset = TryReadPreset(baseVfs, character, costume, 1);
+        var bPreset = TryReadPreset(sourceBVfs, character, sourceB.Costume, sourceBColor);
+        var bBasePreset = sourceBColor == 1 ? TryReadPreset(sourceBVfs, character, sourceB.Costume, 0) : null;
+
+        // Only reserve Source A's preset material names against Source B when Source B will NOT be exported
+        // onto Source B's own costume slot (otherwise keep Source B's native names so in-game Color 1..10 work).
+        HashSet<string>? reservedA = crossCostumeExport && aPreset is not null
+            ? aPreset.MaterialsFor(sourceA.PartNumber).ToHashSet(StringComparer.OrdinalIgnoreCase)
+            : null;
+        AssignOutputNames(entries, reservedA);
+
+        var infoA = sourceA.Materials.ToDictionary(m => m.MaterialIndex);
+        var infoB = sourceB.Materials.ToDictionary(m => m.MaterialIndex);
+        var rawA = new Dictionary<string, MdfRawMaterial>(StringComparer.OrdinalIgnoreCase);
+        foreach (var rm in sourceA.RawMaterials) rawA.TryAdd(rm.Name, rm);
+        var rawB = new Dictionary<string, MdfRawMaterial>(StringComparer.OrdinalIgnoreCase);
+        foreach (var rm in sourceB.RawMaterials) rawB.TryAdd(rm.Name, rm);
+
+        // Build body collider once if any included piece enables AutoAntiClip
+        MeshDeformer.BodyCollider? collider = null;
+        if (included.Any(e => e.Deform.AutoAntiClip))
+        {
+            var bodyPieces = new List<(MeshData mesh, int smIdx)>();
+            foreach (var b in included.Where(e => e.IsBodyCollider))
+            {
+                var part = b.IsSecondary ? sourceB : sourceA;
+                var dict = b.IsSecondary ? infoB : infoA;
+                if (dict.TryGetValue(b.MaterialIndex, out var mi))
+                    foreach (int si in mi.SubMeshIndices)
+                        bodyPieces.Add((part.Mesh, si));
+            }
+            if (bodyPieces.Count > 0)
+                collider = new MeshDeformer.BodyCollider(bodyPieces);
+            else
+                warnings.Add("Auto anti-clipping is enabled, but no body collider material is marked.");
+        }
+
+        var mergePieces = new List<MeshMergePiece>();
+        var mergedMdfMats = new List<MdfRawMaterial>();
+        var relocatedB = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        int totalPushed = 0;
+
+        foreach (var entry in included)
+        {
+            var srcPart = entry.IsSecondary ? sourceB : sourceA;
+            var infoDict = entry.IsSecondary ? infoB : infoA;
+            var rawDict = entry.IsSecondary ? rawB : rawA;
+            if (!infoDict.TryGetValue(entry.MaterialIndex, out var matInfo)) continue;
+
+            float[]? posOverride = null;
+            float[]? normOverride = null;
+            entry.LastPushedVertices = 0;
+            if (entry.Deform.HasAnyEffect)
+            {
+                var col = entry.IsBodyCollider ? null : collider;
+                var (pOut, nOut, pushed) = MeshDeformer.DeformSubMeshes(srcPart.Mesh, matInfo.SubMeshIndices, entry.Deform, col);
+                posOverride = pOut;
+                normOverride = nOut;
+                entry.LastPushedVertices = pushed;
+                totalPushed += pushed;
+            }
+
+            foreach (int si in matInfo.SubMeshIndices)
+            {
+                mergePieces.Add(new MeshMergePiece
+                {
+                    Source = srcPart.Mesh,
+                    SubMeshIndex = si,
+                    MaterialName = entry.OutputName,
+                    PositionsOverride = posOverride,
+                    NormalsOverride = normOverride,
+                });
+            }
+
+            if (!rawDict.TryGetValue(entry.SourceName, out var origMat))
+            {
+                warnings.Add($"Material '{entry.SourceName}' not found in .mdf2.");
+                continue;
+            }
+
+            var cloned = CloneRawMaterial(origMat, entry.OutputName);
+
+            // Transfer Source B's costume color preset into the merged .mdf2's CustomizeColor_0..7 so fused clothes
+            // keep their original colors both in preview and in-game (instead of turning raw gray).
+            if (entry.IsSecondary && (bPreset is not null || bBasePreset is not null))
+            {
+                bool targetPresetCoversIt = !crossCostumePreview
+                    && entry.OutputName.Equals(entry.SourceName, StringComparison.OrdinalIgnoreCase)
+                    && aPreset?.Find(sourceA.PartNumber, entry.OutputName) is not null;
+                if (!targetPresetCoversIt)
+                    BakePresetColorsIntoMdf(cloned, entry.SourceName, sourceB.PartNumber, bPreset, bBasePreset);
+            }
+
+            // Isolate any Source B texture that differs from Source A
+            if (entry.IsSecondary)
+            {
+                foreach (var tex in cloned.Textures)
+                {
+                    if (string.IsNullOrEmpty(tex.Path) || tex.Path.StartsWith("systems/", StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    if (relocatedB.TryGetValue(tex.Path, out var existingPath))
+                    {
+                        tex.Path = existingPath;
+                        continue;
+                    }
+
+                    var locB = Sf6Paths.ResolveTexture(sourceBVfs, tex.Path);
+                    if (locB is null) continue;
+                    var locA = Sf6Paths.ResolveTexture(baseVfs, tex.Path);
+
+                    bool needsIsolate = locA is null
+                        || sourceBVfs.IsModFile(locB)
+                        || baseVfs.IsModFile(locA)
+                        || !string.Equals(locA.Container, locB.Container, StringComparison.OrdinalIgnoreCase)
+                        || !string.Equals(locA.Path, locB.Path, StringComparison.OrdinalIgnoreCase);
+
+                    if (!needsIsolate) continue;
+
+                    var texBytes = sourceBVfs.ReadFile(locB.Path);
+                    if (texBytes is null) continue;
+                    texBytes = (byte[])texBytes.Clone();
+                    if (texBytes.Length > 0x1C)
+                        texBytes[0x1C] = (byte)(texBytes[0x1C] & ~1); // standalone full-res texture, no streaming lookup
+
+                    string ver = Sf6Paths.TexVersions.FirstOrDefault(v => locB.Path.EndsWith("." + v, StringComparison.OrdinalIgnoreCase))
+                                 ?? Sf6Paths.TexVersions[0];
+                    string stem = Path.GetFileNameWithoutExtension(tex.Path.Replace('\\', '/'));
+                    uint hash = Fnv1a(tex.Path.ToLowerInvariant());
+                    string newRes = $"product/model/esf/esf{character:000}/{costume:000}/mvfusion/{stem}_{hash:x8}.tex".ToLowerInvariant();
+                    string newVPath = $"natives/stm/{newRes}.{ver}";
+
+                    memoryFiles[newVPath] = texBytes;
+                    relocatedB[tex.Path] = newRes;
+                    tex.Path = newRes;
+                }
+            }
+
+            mergedMdfMats.Add(cloned);
+        }
+
+        if (mergePieces.Count == 0 || mergedMdfMats.Count == 0)
+        {
+            warnings.Add("Nothing to merge.");
+            return new(false, memoryFiles, requiredExportSlot, slotLockError, totalPushed, false, warnings);
+        }
+
+        // Physics (.chain.52 & .havokcloth.1.x64): ribbons, sleeves, tassels, and skirts from Source B need Source B's
+        // physics & skeleton order so Havok cloth sleeves/skirts and chains work properly in-game.
+        bool useBPhysics = physicsMode switch
+        {
+            FusionPhysicsMode.UseSourceB => true,
+            FusionPhysicsMode.KeepSourceA => false,
+            _ => included.Count(e => e.IsSecondary && !e.IsBodyCollider) > included.Count(e => !e.IsSecondary && !e.IsBodyCollider),
+        };
+
+        var skelBase = (requiredExportSlot == sourceB.Costume || useBPhysics) ? sourceB.Mesh : sourceA.Mesh;
+        var mergedMesh = MeshWriter.Merge(mergePieces, baseSkeletonSource: skelBase);
+        memoryFiles[sourceA.MeshPath] = MeshWriter.Write(mergedMesh);
+        memoryFiles[sourceA.MdfPath] = Mdf2Writer.Write(mergedMdfMats);
+
+        bool usedSecondaryPhysics = false;
+        if (useBPhysics && FindChainBytes(sourceBVfs, sourceB.MeshPath, sourceB.Mesh) is { } bChainBytes)
+        {
+            string targetChainPath = TargetChainPath(baseVfs, sourceA.MeshPath);
+            memoryFiles[targetChainPath] = bChainBytes;
+            usedSecondaryPhysics = true;
+        }
+        if (useBPhysics && FindHavokClothBytes(sourceBVfs, sourceB.Character, sourceB.Costume, sourceB.PartNumber) is { } bHavokBytes)
+        {
+            string targetHavokPath = $"natives/stm/product/model/esf/esf{character:000}/{costume:000}/esf{character:000}_{costume:000}_{sourceA.PartNumber:00}.havokcloth.1.x64";
+            memoryFiles[targetHavokPath] = bHavokBytes;
+            usedSecondaryPhysics = true;
+        }
+
+        return new(true, memoryFiles, requiredExportSlot, slotLockError, totalPushed, usedSecondaryPhysics, warnings);
+    }
+
+    /// <summary>
+    /// Writes Source B's resolved linear CustomizeColor_0..7 and BlendRate floats directly into the material's
+    /// .mdf2 property buffer so the material renders with its authentic colors even when moved to another costume slot.
+    /// </summary>
+    private static void BakePresetColorsIntoMdf(
+        MdfRawMaterial mat, string sourceMatName, int partNumber, CostumeColorPreset? preset, CostumeColorPreset? basePreset)
+    {
+        var slots = preset?.Find(partNumber, sourceMatName);
+        var baseSlots = basePreset?.Find(partNumber, sourceMatName);
+        if (slots is null && baseSlots is null) return;
+
+        bool isHair = mat.ShaderPath.Contains("Hair", StringComparison.OrdinalIgnoreCase);
+        bool isSkin = mat.ShaderPath.Contains("Character_Body", StringComparison.OrdinalIgnoreCase)
+                   || mat.ShaderPath.Contains("Character_Face", StringComparison.OrdinalIgnoreCase);
+
+        static ColorSlot[]? ZeroOff(ColorSlot[]? s)
+        {
+            if (s is null || !s.Any(x => x.ZeroRate)) return s;
+            var c = (ColorSlot[])s.Clone();
+            for (int i = 0; i < c.Length; i++) if (c[i].ZeroRate) c[i] = c[i] with { Weight = 0, Enabled = false };
+            return c;
+        }
+        if (!isHair) { slots = ZeroOff(slots); baseSlots = ZeroOff(baseSlots); }
+
+        var propsByName = new Dictionary<string, MdfRawProperty>(StringComparer.OrdinalIgnoreCase);
+        foreach (var p in mat.Properties) propsByName.TryAdd(p.Name, p);
+
+        for (int i = 0; i < CostumeColorPreset.SlotCount; i++)
+        {
+            if (!propsByName.TryGetValue($"CustomizeColor_{i}", out var colProp) || colProp.ParamCount < 3) continue;
+            if (colProp.DataOffset < 0 || colProp.DataOffset + 12 > mat.PropertyBuffer.Length) continue;
+
+            propsByName.TryGetValue($"CustomizeColor_{i}_BlendRate", out var rateProp);
+            float curRate = 1f;
+            bool hasRate = rateProp is not null && rateProp.ParamCount >= 1 && rateProp.DataOffset >= 0 && rateProp.DataOffset + 4 <= mat.PropertyBuffer.Length;
+            if (hasRate) curRate = BinaryPrimitives.ReadSingleLittleEndian(mat.PropertyBuffer.AsSpan(rateProp!.DataOffset));
+            bool mdfZeroRate = !isHair && hasRate && curRate <= 0f;
+
+            float EffWeight(ColorSlot s) => mdfZeroRate && !s.ExplicitRate ? 0f : s.Weight;
+
+            ColorSlot? chosen = null;
+            if (slots is not null && slots[i].Enabled) chosen = slots[i];
+            else if (baseSlots is not null && baseSlots[i].Enabled) chosen = baseSlots[i];
+            else
+            {
+                ColorSlot? off = baseSlots is not null
+                    ? (baseSlots[i].Weight > 0 ? baseSlots[i] : (ColorSlot?)null)
+                    : (slots is not null && slots[i].Weight > 0 ? slots[i] : (ColorSlot?)null);
+                if (off is { } o && !(isSkin && i == 0 && o.Color.X > 0.85f && o.Color.Y < 0.3f && o.Color.Z < 0.3f))
+                    chosen = o;
+            }
+            if (chosen is not { } sl) continue;
+
+            float weight = EffWeight(sl);
+            if (weight <= 0f) continue;
+
+            var lin = ModelLoader.ToLinear(sl.Color);
+            // If the target color is very close to neutral 0.5, keep 0.50196 so it stays neutral; otherwise write exact linear color
+            var span = mat.PropertyBuffer.AsSpan(colProp.DataOffset);
+            BinaryPrimitives.WriteSingleLittleEndian(span[0..], lin.X);
+            BinaryPrimitives.WriteSingleLittleEndian(span[4..], lin.Y);
+            BinaryPrimitives.WriteSingleLittleEndian(span[8..], lin.Z);
+            if (hasRate)
+                BinaryPrimitives.WriteSingleLittleEndian(mat.PropertyBuffer.AsSpan(rateProp!.DataOffset), weight);
+        }
+    }
+
+    private static CostumeColorPreset? TryReadPreset(GameFileSystem vfs, int ch, int co, int color)
+    {
+        var path = CostumeColorPreset.PresetPath(ch, co, color);
+        if (vfs.ReadFile(path) is not { } bytes) return null;
+        try { return CostumeColorPreset.Read(bytes); }
+        catch { return null; }
+    }
+
+    private static byte[]? FindChainBytes(GameFileSystem vfs, string meshPath, MeshData mesh)
+    {
+        var p = meshPath.Replace('\\', '/');
+        int dot = p.IndexOf(".mesh", StringComparison.OrdinalIgnoreCase);
+        if (dot <= 0) return null;
+        string stem = p[..dot], dir = Path.GetDirectoryName(stem)!.Replace('\\', '/'), name = Path.GetFileName(stem);
+        string up = Path.GetDirectoryName(dir)!.Replace('\\', '/');
+
+        byte[]? bestBytes = null;
+        int bestCov = -1;
+        var boneNames = mesh.Bones.Select(b => b.Name).ToHashSet(StringComparer.Ordinal);
+
+        void Consider(string cand)
+        {
+            if (vfs.ReadFile(cand) is not { } cb) return;
+            try
+            {
+                var c = ChainFile.Read(cb);
+                int cov = c.Groups.Count(g => boneNames.Contains(g.TerminateNodeName));
+                if (cov > bestCov) { bestCov = cov; bestBytes = cb; }
+            }
+            catch { }
+        }
+
+        Consider($"{dir}/{name}_chain.chain.52");
+        Consider($"{up}/{name}_chain.chain.52");
+        foreach (var cand in vfs.ListModFiles(dir, ".chain.52").Concat(vfs.ListModFiles(up, ".chain.52")))
+            Consider(cand);
+
+        return bestBytes;
+    }
+
+    private static byte[]? FindHavokClothBytes(GameFileSystem vfs, int ch, int co, int part)
+    {
+        string p1 = $"natives/stm/product/model/esf/esf{ch:000}/{co:000}/esf{ch:000}_{co:000}_{part:00}.havokcloth.1.x64";
+        if (vfs.ReadFile(p1) is { } b1) return b1;
+        string p2 = $"natives/stm/product/model/esf/esf{ch:000}/{co:000}/{part:00}/esf{ch:000}_{co:000}_{part:00}.havokcloth.1.x64";
+        return vfs.ReadFile(p2);
+    }
+
+    private static string TargetChainPath(GameFileSystem baseVfs, string meshPath)
+    {
+        var p = meshPath.Replace('\\', '/');
+        int dot = p.IndexOf(".mesh", StringComparison.OrdinalIgnoreCase);
+        string stem = p[..dot], dir = Path.GetDirectoryName(stem)!.Replace('\\', '/'), name = Path.GetFileName(stem);
+        string up = Path.GetDirectoryName(dir)!.Replace('\\', '/');
+        string inDir = $"{dir}/{name}_chain.chain.52";
+        string inUp = $"{up}/{name}_chain.chain.52";
+        return baseVfs.Exists(inDir) ? inDir : inUp;
+    }
+
+    private static MdfRawMaterial CloneRawMaterial(MdfRawMaterial src, string newName) => new()
+    {
+        Name = newName,
+        ShaderPath = src.ShaderPath,
+        ShaderType = src.ShaderType,
+        Flags = src.Flags,
+        Textures = src.Textures.Select(t => new MdfRawTexture { Type = t.Type, Path = t.Path, Pad = t.Pad }).ToList(),
+        Properties = src.Properties.Select(p => new MdfRawProperty { Name = p.Name, DataOffset = p.DataOffset, ParamCount = p.ParamCount, Gap = p.Gap }).ToList(),
+        PropertyBuffer = (byte[])src.PropertyBuffer.Clone(),
+        GpbfPairs = [.. src.GpbfPairs],
+    };
+
+    private static string MakeUnique(string baseName, HashSet<string> used, string suffix)
+    {
+        if (!used.Contains(baseName)) return baseName;
+        string candidate = string.IsNullOrEmpty(suffix) ? baseName + "_2" : baseName + suffix;
+        int n = 2;
+        while (used.Contains(candidate))
+            candidate = $"{baseName}{(string.IsNullOrEmpty(suffix) ? "" : suffix)}_{n++}";
+        return candidate;
+    }
+
+    private static uint Fnv1a(string s)
+    {
+        uint h = 2166136261;
+        foreach (char c in s) h = (h ^ c) * 16777619;
+        return h;
+    }
+}

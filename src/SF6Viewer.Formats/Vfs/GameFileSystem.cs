@@ -4,7 +4,7 @@ using System.Text.RegularExpressions;
 
 namespace SF6Viewer.Formats.Vfs;
 
-public enum FileOrigin { Loose, Pak }
+public enum FileOrigin { Loose, Pak, Memory }
 
 public sealed record FileLocation(string Path, FileOrigin Origin, string Container, DateTime TimestampUtc);
 
@@ -21,12 +21,57 @@ public sealed partial class GameFileSystem : IDisposable
 {
     private readonly PakKeys? _keys;
     private List<PakFile> _paks = [];
+    private readonly bool _ownsPaks = true;
+    private readonly bool _ownsOverlayPaks = true;
+    private readonly bool _vanillaOnly;
+    private readonly Dictionary<string, byte[]>? _memoryOverlay;
+    private readonly DateTime _memoryStampUtc = DateTime.UtcNow;
 
     public string GameRoot { get; }
     public IReadOnlyList<PakFile> Paks => _paks;
     public List<string> Warnings { get; } = [];
+    public IReadOnlyCollection<string> MemoryOverlayPaths => _memoryOverlay is null ? [] : _memoryOverlay.Keys;
 
     private GameFileSystem(string root, PakKeys? keys) { GameRoot = root; _keys = keys; }
+
+    private GameFileSystem(GameFileSystem parent, bool vanillaOnly, IEnumerable<string>? overlayDirs, IReadOnlyDictionary<string, byte[]>? memoryOverlay, bool inheritParentOverlay)
+    {
+        GameRoot = parent.GameRoot;
+        _keys = parent._keys;
+        _paks = new List<PakFile>(parent._paks);
+        _ownsPaks = false;
+        _vanillaOnly = vanillaOnly;
+
+        if (inheritParentOverlay)
+        {
+            _overlayDirs = new List<string>(parent._overlayDirs);
+            _overlayPaks = new List<PakFile>(parent._overlayPaks);
+            _overlayFilter = parent._overlayFilter;
+            _ownsOverlayPaks = false;
+        }
+        else if (overlayDirs is not null)
+        {
+            SetOverlay(overlayDirs);
+        }
+
+        if (memoryOverlay is { Count: > 0 })
+        {
+            _memoryOverlay = new Dictionary<string, byte[]>(memoryOverlay.Count, StringComparer.OrdinalIgnoreCase);
+            foreach (var (k, v) in memoryOverlay)
+                _memoryOverlay[PathUtil.Normalize(k)] = v;
+        }
+    }
+
+    /// <summary>Creates a lightweight view sharing open game paks that reads ONLY official game .pak archives (skipping loose files, mod paks, and overlays).</summary>
+    public GameFileSystem CreateVanillaView() => new(this, vanillaOnly: true, overlayDirs: null, memoryOverlay: null, inheritParentOverlay: false);
+
+    /// <summary>Creates a lightweight view sharing open game paks with its own mod overlay directories (for loading a second mod in Outfit Fusion).</summary>
+    public GameFileSystem CreateOverlayView(IEnumerable<string>? overlayDirs, bool vanillaBase = true) =>
+        new(this, vanillaOnly: vanillaBase, overlayDirs: overlayDirs, memoryOverlay: null, inheritParentOverlay: false);
+
+    /// <summary>Creates a lightweight view layering in-memory virtual files (e.g. fused .mesh / .mdf2 / textures) on top of this VFS.</summary>
+    public GameFileSystem CreateMemoryView(IReadOnlyDictionary<string, byte[]> memoryFiles) =>
+        new(this, vanillaOnly: _vanillaOnly, overlayDirs: null, memoryOverlay: memoryFiles, inheritParentOverlay: true);
 
     public static GameFileSystem Open(string gameRoot, PakKeys? keys = null)
     {
@@ -110,10 +155,20 @@ public sealed partial class GameFileSystem : IDisposable
     private bool _looseFirst;
     private DateTime _looseCfgStamp = DateTime.MaxValue;
 
+    public bool IsOfficialPak(PakFile pak)
+    {
+        // Official DLC paks under dlc/ or pdlc/ are never mods (even small pdlc paks with < 3000 entries)
+        if (!string.Equals(Path.GetDirectoryName(pak.FilePath), GameRoot, StringComparison.OrdinalIgnoreCase)) return true;
+        return pak.Entries.Count >= ModPakMaxEntries || Path.GetFileName(pak.FilePath).Equals("re_chunk_000.pak", StringComparison.OrdinalIgnoreCase);
+    }
+
     private PakFile? PakWith(ulong hash)
     {
         foreach (var pak in _paks)
+        {
+            if (_vanillaOnly && !IsOfficialPak(pak)) continue;
             if (pak.Contains(hash)) return pak;
+        }
         return null;
     }
 
@@ -121,18 +176,25 @@ public sealed partial class GameFileSystem : IDisposable
 
     private List<string> _overlayDirs = [];
     private List<PakFile> _overlayPaks = [];
+    private Func<string, bool>? _overlayFilter;
 
     /// <summary>Folders of an imported mod (each holding natives/ and/or .pak files), read before the game's files</summary>
     public IReadOnlyList<string> OverlayDirs => _overlayDirs;
 
+    /// <summary>Whether an imported overlay virtual path is allowed by the active part filter.</summary>
+    public bool IsOverlayAllowed(string vpath) => _overlayFilter is null || _overlayFilter(PathUtil.Normalize(vpath));
+
     /// <summary>
     /// Shows a mod without installing it: its loose files and paks win over everything else, as if it were the
     /// last mod installed. Several folders = several options of one mod; the first wins. Empty / null removes it.
+    /// Optional <paramref name="filter"/> can exclude specific parts (e.g. hair, head, or color presets).
     /// </summary>
-    public void SetOverlay(IEnumerable<string>? dirs)
+    public void SetOverlay(IEnumerable<string>? dirs, Func<string, bool>? filter = null)
     {
-        foreach (var p in _overlayPaks) p.Dispose();
+        if (_ownsOverlayPaks)
+            foreach (var p in _overlayPaks) p.Dispose();
         _overlayPaks = [];
+        _overlayFilter = filter;
         _overlayDirs = (dirs ?? []).Where(Directory.Exists).Select(Path.GetFullPath).ToList();
         foreach (var dir in _overlayDirs)
             foreach (var path in Directory.EnumerateFiles(dir, "*.pak", SearchOption.TopDirectoryOnly).OrderByDescending(f => f, StringComparer.OrdinalIgnoreCase))
@@ -144,6 +206,7 @@ public sealed partial class GameFileSystem : IDisposable
 
     private string? OverlayFile(string vpath)
     {
+        if (_overlayFilter is not null && !_overlayFilter(vpath)) return null;
         foreach (var dir in _overlayDirs)
         {
             var f = Path.Combine(dir, vpath.Replace('/', Path.DirectorySeparatorChar));
@@ -152,13 +215,21 @@ public sealed partial class GameFileSystem : IDisposable
         return null;
     }
 
-    private PakFile? OverlayPakWith(ulong hash) => _overlayPaks.FirstOrDefault(p => p.Contains(hash));
+    private PakFile? OverlayPakWith(string vpath, ulong hash) =>
+        _overlayFilter is not null && !_overlayFilter(vpath) ? null : _overlayPaks.FirstOrDefault(p => p.Contains(hash));
 
     public FileLocation? Locate(string vpath)
     {
         vpath = PathUtil.Normalize(vpath);
+        if (_memoryOverlay is not null && _memoryOverlay.ContainsKey(vpath))
+            return new FileLocation(vpath, FileOrigin.Memory, "<fused>", _memoryStampUtc);
         if (OverlayFile(vpath) is { } of) return new FileLocation(vpath, FileOrigin.Loose, of, File.GetLastWriteTimeUtc(of));
-        if (_overlayPaks.Count > 0 && OverlayPakWith(Murmur3.PathHash(vpath)) is { } op) return new FileLocation(vpath, FileOrigin.Pak, op.FilePath, op.LastWriteTimeUtc);
+        if (_overlayPaks.Count > 0 && OverlayPakWith(vpath, Murmur3.PathHash(vpath)) is { } op) return new FileLocation(vpath, FileOrigin.Pak, op.FilePath, op.LastWriteTimeUtc);
+        if (_vanillaOnly)
+        {
+            var vp = PakWith(Murmur3.PathHash(vpath));
+            return vp is not null ? new FileLocation(vpath, FileOrigin.Pak, vp.FilePath, vp.LastWriteTimeUtc) : null;
+        }
         var loose = LoosePath(vpath);
         var pak = LooseFirst && File.Exists(loose) ? null : PakWith(Murmur3.PathHash(vpath));
         if (pak is not null) return new FileLocation(vpath, FileOrigin.Pak, pak.FilePath, pak.LastWriteTimeUtc);
@@ -173,13 +244,11 @@ public sealed partial class GameFileSystem : IDisposable
     /// </summary>
     public bool IsModFile(FileLocation loc)
     {
-        if (loc.Origin == FileOrigin.Loose) return true;
+        if (loc.Origin is FileOrigin.Loose or FileOrigin.Memory) return true;
         if (_overlayPaks.Any(p => p.FilePath == loc.Container)) return true;
         var pak = _paks.FirstOrDefault(p => p.FilePath == loc.Container);
         if (pak is null) return false;
-        // Official DLC paks under dlc/ or pdlc/ are never mods (even small pdlc paks with < 3000 entries)
-        if (!string.Equals(Path.GetDirectoryName(pak.FilePath), GameRoot, StringComparison.OrdinalIgnoreCase)) return false;
-        return pak.Entries.Count < ModPakMaxEntries && !Path.GetFileName(pak.FilePath).Equals("re_chunk_000.pak", StringComparison.OrdinalIgnoreCase);
+        return !IsOfficialPak(pak);
     }
 
     private const int ModPakMaxEntries = 3000;
@@ -229,12 +298,21 @@ public sealed partial class GameFileSystem : IDisposable
     public byte[]? ReadFile(string vpath)
     {
         vpath = PathUtil.Normalize(vpath);
+        if (_memoryOverlay is not null && _memoryOverlay.TryGetValue(vpath, out var mem)) return mem;
         if (OverlayFile(vpath) is { } of) { ModFileRead?.Invoke($"{vpath} (imported mod)"); return File.ReadAllBytes(of); }
-        if (_overlayPaks.Count > 0)
+        if (_overlayPaks.Count > 0 && (_overlayFilter is null || _overlayFilter(vpath)))
         {
             ulong h = Murmur3.PathHash(vpath);
             foreach (var pak in _overlayPaks)
                 if (pak.Entries.TryGetValue(h, out var entry)) { ModFileRead?.Invoke($"{vpath} ({Path.GetFileName(pak.FilePath)}, imported mod)"); return pak.Read(entry); }
+        }
+        if (_vanillaOnly)
+        {
+            ulong hash = Murmur3.PathHash(vpath);
+            foreach (var pak in _paks)
+                if (IsOfficialPak(pak) && pak.Entries.TryGetValue(hash, out var entry))
+                    return pak.Read(entry);
+            return null;
         }
         var loose = LoosePath(vpath);
         bool hasLoose = File.Exists(loose);
@@ -244,7 +322,7 @@ public sealed partial class GameFileSystem : IDisposable
             foreach (var pak in _paks)
                 if (pak.Entries.TryGetValue(hash, out var entry))
                 {
-                    if (ModFileRead is { } note && pak.Entries.Count < ModPakMaxEntries && !Path.GetFileName(pak.FilePath).Equals("re_chunk_000.pak", StringComparison.OrdinalIgnoreCase))
+                    if (ModFileRead is { } note && !IsOfficialPak(pak))
                         note($"{vpath} (mod pak {Path.GetFileName(pak.FilePath)})");
                     return pak.Read(entry);
                 }
@@ -262,9 +340,15 @@ public sealed partial class GameFileSystem : IDisposable
 
     public void Dispose()
     {
-        foreach (var p in _overlayPaks) p.Dispose();
-        _overlayPaks.Clear();
-        foreach (var p in _paks) p.Dispose();
-        _paks.Clear();
+        if (_ownsOverlayPaks)
+        {
+            foreach (var p in _overlayPaks) p.Dispose();
+            _overlayPaks.Clear();
+        }
+        if (_ownsPaks)
+        {
+            foreach (var p in _paks) p.Dispose();
+            _paks.Clear();
+        }
     }
 }

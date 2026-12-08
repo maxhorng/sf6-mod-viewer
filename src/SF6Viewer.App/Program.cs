@@ -9,6 +9,26 @@ using Silk.NET.Windowing;
 
 // --snapshot <out.png> <character> <costume> [yawDegrees] [full|head] [color] [motlistLabel clipIndex frame [warmupFrames]]
 //   Renders one costume offscreen, saves a PNG, and exits (used for automated render checks; no window appears)
+// Single-file builds with IncludeNativeLibrariesForSelfExtract=true extract glfw3.dll and cimgui.dll into
+// NATIVE_DLL_SEARCH_DIRECTORIES (%TEMP%\.net\...); register those directories with Silk.NET's path resolver
+// BEFORE GlfwWindowing checks whether glfw3 is loadable.
+if (AppContext.GetData("NATIVE_DLL_SEARCH_DIRECTORIES") is string nativeSearchDirs
+    && Silk.NET.Core.Loader.PathResolver.Default is Silk.NET.Core.Loader.DefaultPathResolver defaultResolver)
+{
+    var dirs = nativeSearchDirs.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+    defaultResolver.Resolvers.Insert(0, name =>
+    {
+        var file = Path.GetFileName(name);
+        var list = new List<string>(dirs.Length * 2);
+        foreach (var d in dirs)
+        {
+            list.Add(Path.Combine(d, file));
+            if (!file.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
+                list.Add(Path.Combine(d, file + ".dll"));
+        }
+        return list;
+    });
+}
 // Single-file builds can't find the GLFW backends by reflection: register them explicitly
 Silk.NET.Windowing.Glfw.GlfwWindowing.RegisterPlatform();
 Silk.NET.Input.Glfw.GlfwInput.RegisterPlatform();
@@ -148,6 +168,68 @@ if (cli.Length >= 5 && cli[0] == "--export")
     return;
 }
 
+// --fusion-test <character> <costumeA> <costumeB> <outFolder>: end-to-end Outfit Fusion + anti-clip + transparency export & reload test
+if (cli.Length >= 5 && cli[0] == "--fusion-test")
+{
+    var root = SF6Viewer.App.Ui.ViewerSettings.Load().GameRoot;
+    using var vfs = SF6Viewer.Formats.Vfs.GameFileSystem.Open(root, SF6Viewer.Formats.Pak.PakKeys.TryLoad(Path.Combine(AppContext.BaseDirectory, "pak_keys.json")));
+    if (Environment.GetEnvironmentVariable("SF6_OVERLAY") is { } ovl) vfs.SetOverlay(ovl.Split(';'));
+    int ch = int.Parse(cli[1]), coA = int.Parse(cli[2]), coB = int.Parse(cli[3]);
+    using var vanVfs = vfs.CreateVanillaView();
+    var pA = SF6Viewer.App.Editing.OutfitFusion.LoadPart(vfs, ch, coA, 1, out var errA) ?? throw new Exception("LoadPart A failed: " + errA);
+    var pB = SF6Viewer.App.Editing.OutfitFusion.LoadPart(vanVfs, ch, coB, 1, out var errB) ?? throw new Exception("LoadPart B failed: " + errB);
+    var entries = SF6Viewer.App.Editing.OutfitFusion.CreateDefaultEntries(pA, pB);
+    foreach (var e in entries.Where(x => x.Included && !x.IsBodyCollider))
+    {
+        e.Deform.AutoAntiClip = true;
+        e.Deform.InflateMm = 2.0f;
+    }
+    var sw = System.Diagnostics.Stopwatch.StartNew();
+    var fres = SF6Viewer.App.Editing.OutfitFusion.Build(vfs, vanVfs, ch, coA, pA, pB, entries);
+    Console.WriteLine($"Fusion build: ok={fres.Ok} files={fres.MemoryFiles.Count} pushed={fres.TotalPushedVertices} reqSlot={fres.RequiredExportSlot} lockErr={fres.SlotLockError ?? "-"} ({sw.ElapsedMilliseconds}ms)");
+    foreach (var w in fres.Warnings) Console.WriteLine("  warn: " + w);
+    if (!fres.Ok) return;
+
+    using var fusedVfs = vfs.CreateMemoryView(fres.MemoryFiles);
+    var fusedModel = SF6Viewer.App.Rendering.ModelLoader.Load(fusedVfs, SF6Viewer.Formats.Vfs.CostumeScanner.Resolve(fusedVfs, ch, coA),
+        new HashSet<string>(), SF6Viewer.Formats.Rsz.CostumeColorPreset.PresetPath(ch, coA, 1), readTextures: true);
+    Console.WriteLine($"Preview reload: {fusedModel.Parts.Count} parts, {fusedModel.Errors.Count} errors, {fusedModel.Warnings.Count} warnings");
+    foreach (var e in fusedModel.Errors) Console.WriteLine("  PREVIEW ERR: " + e);
+
+    // Apply 45% opacity to the first fused Source B clothing material and run full export
+    var edits = new Dictionary<string, SF6Viewer.App.Rendering.MaterialEdit>();
+    var firstCloth = entries.FirstOrDefault(x => x.Included && x.IsSecondary && !x.IsBodyCollider);
+    if (firstCloth is not null)
+    {
+        edits[SF6Viewer.App.Rendering.MaterialEditStore.MaterialKey("01 Body", firstCloth.OutputName)] = new()
+        {
+            Enabled = true,
+            Amount = 0f,
+            Opacity = 0.45f,
+        };
+        Console.WriteLine($"Testing 45% BlueNoise opacity on fused cloth: {firstCloth.OutputName}");
+    }
+    int verifySlot = fres.RequiredExportSlot ?? coA;
+    var expRes = SF6Viewer.App.Editing.RecolorExporter.Run(new(fusedVfs, ch, coA, SF6Viewer.Formats.Rsz.CostumeColorPreset.PresetPath(ch, coA, 1),
+        edits, cli[4], "Fusion SelfTest", "tester", "", null, IncludeModFiles: true, Format: SF6Viewer.App.Editing.ExportFormat.Folder,
+        TargetCostume: fres.RequiredExportSlot is int rs && rs != coA ? rs : null,
+        HasFusion: true, FusionRequiredSlot: fres.RequiredExportSlot, FusionSlotLockError: fres.SlotLockError, FusionPartNumber: 1), s => Console.WriteLine($"  [exp] {s}"));
+    Console.WriteLine(expRes.Ok ? $"EXPORT OK (slot {verifySlot}): {expRes.ModFolder}" : "EXPORT FAILED");
+    if (expRes.Ok && expRes.ModFolder is not null)
+    {
+        using var verifyVfs = vfs.CreateOverlayView([expRes.ModFolder], vanillaBase: true);
+        var back = SF6Viewer.App.Rendering.ModelLoader.Load(verifyVfs, SF6Viewer.Formats.Vfs.CostumeScanner.Resolve(verifyVfs, ch, verifySlot),
+            new HashSet<string>(), SF6Viewer.Formats.Rsz.CostumeColorPreset.PresetPath(ch, verifySlot, 1), readTextures: true);
+        Console.WriteLine($"Exported mod reload (slot {verifySlot}): {back.Parts.Count} parts, {back.Errors.Count} errors, {back.Warnings.Count} warnings");
+        foreach (var e in back.Errors) Console.WriteLine("  RELOAD ERR: " + e);
+        var bodyPart = back.Parts.FirstOrDefault(p => p.Label == "01 Body");
+        if (bodyPart is not null)
+            foreach (var m in bodyPart.Materials)
+                Console.WriteLine($"  mat {m.Name,-30} surface={m.Surface} alphaTest={m.AlphaTest} twoSided={m.TwoSided} atos={m.AtosKey is not null}");
+    }
+    return;
+}
+
 // --physfiles <character> <costume>...: the costumes' cloth / joint driver files (tests)
 if (cli.Length >= 3 && cli[0] == "--physfiles")
 {
@@ -174,7 +256,7 @@ var options = WindowOptions.Default with
 {
     IsVisible = !snapshotMode && !uiShot,
     Size = new Vector2D<int>(1600, 900),
-    Title = editorMode ? "SF6 Mod Color Editor" : "SF6 Mod & Costume Viewer",
+    Title = editorMode ? "SF6 Mod Editor" : "SF6 Mod & Costume Viewer",
     API = new GraphicsAPI(ContextAPI.OpenGL, ContextProfile.Core, ContextFlags.ForwardCompatible, new APIVersion(3, 3)),
     Samples = 4,
 };
@@ -194,7 +276,7 @@ window.Load += () =>
     var uiSettings = SF6Viewer.App.Ui.ViewerSettings.Load();
     SF6Viewer.App.Ui.Loc.Set(uiShot && cli.Length > 2 ? cli[2] : uiSettings.Language);
     imgui = new ImGuiController(gl, window, input, () => SF6Viewer.App.Ui.Theme.Setup(uiSettings.GameRoot));
-    app = new ViewerApp(gl, editorStart, editorMode: editorMode || (uiShot && cli.Length > 3 && cli[3] == "mod"));
+    app = new ViewerApp(gl, editorStart, editorMode: editorMode || (uiShot && cli.Length > 3 && cli[3] is "mod" or "fusion"));
     if (uiShot) app.ForceTab = cli.Length > 3 ? cli[3] : "char";
     // SF6_UPDATE_PREVIEW: --uishot with the "update available" window (needs a build with an older -p:Version)
     if (uiShot && Environment.GetEnvironmentVariable("SF6_UPDATE_PREVIEW") is not null)

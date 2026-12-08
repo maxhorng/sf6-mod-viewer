@@ -26,6 +26,10 @@ public sealed partial class ViewerApp
     private string _importRoot = "";
     private List<string> _importOptions = [];
     private List<bool> _importOn = [];
+    private bool _importIncludeBody = true;
+    private bool _importIncludeHair = true;
+    private bool _importIncludeHead = true;
+    private bool _importIncludeColors = true;
 
     // Export
     private string _modName = "", _modAuthor = "", _modDesc = "";
@@ -95,38 +99,56 @@ public sealed partial class ViewerApp
                 }
                 ImGui.EndDisabled();
             }
+            ImGui.TextDisabled(Loc.T("Imported parts (uncheck what you don't want):"));
             ImGui.BeginDisabled(Exporting);
+            bool filterChanged = false;
+            filterChanged |= ImGui.Checkbox(Loc.T("Body & Clothes (01)") + "##impb", ref _importIncludeBody);
+            ImGui.SameLine();
+            filterChanged |= ImGui.Checkbox(Loc.T("Hair (02)") + "##imph", ref _importIncludeHair);
+            filterChanged |= ImGui.Checkbox(Loc.T("Head / Face (00)") + "##impf", ref _importIncludeHead);
+            ImGui.SameLine();
+            filterChanged |= ImGui.Checkbox(Loc.T("Color presets") + "##impc", ref _importIncludeColors);
+            if (filterChanged) ApplyImport(jumpToCostume: false);
             if (ImGui.Button(Loc.T("Remove the import") + "##impoff", new Vector2(-1, 0))) RemoveImport();
             ImGui.EndDisabled();
         }
 
-        ImGui.SeparatorText(Loc.T("2. Recolor"));
+        ImGui.SeparatorText(Loc.T("2. Outfit Fusion & Edit"));
         ImGui.PushTextWrapPos(0);
-        ImGui.TextColored(Theme.TextDim, Loc.T("Pick the costume and color in the Character tab, then paint it in the Recolor tab. Works on the game's own costumes too: no import needed."));
+        ImGui.TextColored(Theme.TextDim, Loc.T("Combine body & clothes in the Outfit Fusion tab, or paint / adjust opacity in the Edit tab. Works on the game's own costumes too: no import needed."));
         ImGui.PopTextWrapPos();
+        if (HasActiveFusion && _fusionInfo is not null)
+            ImGui.TextColored(Theme.Mod, _fusionInfo);
         int n = _model.Edits?.Count(e => e.Value.Enabled && e.Key != MaterialEditStore.SkinKey) ?? 0;
         bool skinOn = _model.Edits?.TryGetValue(MaterialEditStore.SkinKey, out var sk) == true && sk.Enabled;
         n += _edits.AllPresetColors(_settings.LastCharacter, _settings.LastCostume, _activeModId).Sum(kv => kv.Value.Count);
-        ImGui.TextUnformatted(Loc.F("{0} recolored materials on this costume", n));
+        ImGui.TextUnformatted(Loc.F("{0} edited materials on this costume", n));
         if (skinOn) ImGui.TextUnformatted(Loc.T("Skin shine / sweat: changed"));
 
         ImGui.SeparatorText(Loc.T("3. Export as a mod"));
         ImGui.BeginDisabled(Exporting);
         if (_modName.Length == 0 && _source == Source.Costume)
-            _modName = $"{Loc.FighterEnglish(_settings.LastCharacter)} C{_settings.LastCostume} Recolor";
+            _modName = HasActiveFusion
+                ? $"{Loc.FighterEnglish(_settings.LastCharacter)} C{_fusionRequiredSlot ?? _settings.LastCostume} Fusion"
+                : $"{Loc.FighterEnglish(_settings.LastCharacter)} C{_settings.LastCostume} Recolor";
         Theme.Row(Loc.T("Mod name"), 90); ImGui.SetNextItemWidth(-1); ImGui.InputText("##modname", ref _modName, 80);
         Theme.Row(Loc.T("Author"), 90); ImGui.SetNextItemWidth(-1); ImGui.InputText("##modauthor", ref _modAuthor, 60);
         Theme.Row(Loc.T("Description"), 90); ImGui.SetNextItemWidth(-1); ImGui.InputText("##moddesc", ref _modDesc, 200);
         // Two kinds: everything in one mod, or only the recolor on top of the original author's mod
+        if (HasActiveFusion) _includeImported = true;
         ImGui.TextUnformatted(Loc.T("Export as:"));
+        ImGui.BeginDisabled(HasActiveFusion);
         if (ImGui.RadioButton(Loc.T("Complete mod (works on its own)") + "##kind0", _includeImported)) _includeImported = true;
         Theme.HelpTip(Loc.T("Also packs the files of the mods this costume uses now (imported, installed loose or as a pak): mesh, materials, textures, physics. Install only this one; turn the original outfit mod off."));
         if (ImGui.RadioButton(Loc.T("Recolor only (with the original mod)") + "##kind1", !_includeImported)) _includeImported = false;
         Theme.HelpTip(Loc.T("Only the new colors. Keep the original author's mod on in Fluffy, with every option you used here, and put this recolor above it (install it after). Without the original mod the game can't load the costume."));
+        ImGui.EndDisabled();
         ImGui.PushTextWrapPos(0);
-        ImGui.TextColored(Theme.TextDim, Loc.T(_includeImported
-            ? "Turn the original outfit mod off in Fluffy and install only this one."
-            : "Needs the original mod on in Fluffy, with the same options; install this one after it."));
+        ImGui.TextColored(Theme.TextDim, Loc.T(HasActiveFusion
+            ? "Outfit Fusion always exports as a complete mod containing the merged mesh and materials."
+            : _includeImported
+                ? "Turn the original outfit mod off in Fluffy and install only this one."
+                : "Needs the original mod on in Fluffy, with the same options; install this one after it."));
         ImGui.PopTextWrapPos();
         string[] formats = [Loc.T("Automatic"), Loc.T("Folder (loose files)"), Loc.T(".pak file")];
         Theme.Row(Loc.T("Format"), 90);
@@ -134,11 +156,16 @@ public sealed partial class ViewerApp
         ImGui.Combo("##expfmt", ref _exportFormat, formats, formats.Length);
         Theme.HelpTip(Loc.T("Automatic: a .pak when the costume comes from a pak mod (loose files can't override a pak), otherwise a folder. A .pak always wins over other mods, since Fluffy installs it as the newest pak."));
         // Costume slot: the mod can replace another of the fighter's slots (a slot swap).
-        // Restricted to third-party mods (body mesh not from official game .pak) so official DLC costumes cannot be extracted into free slots.
+        // Restricted so official DLC meshes can only ever be exported to their own official slot (e.g. C1 mod body + Vanilla C2 -> locked to C2).
         int slotKey = _settings.LastCharacter * 1000 + _settings.LastCostume;
         if (_exportSlotFor != slotKey) { _exportSlot = -1; _exportSlotFor = slotKey; }
-        bool canSwapSlot = _source == Source.Costume && RecolorExporter.CanSwapSlot(_vfs, _settings.LastCharacter, _settings.LastCostume);
-        if (!canSwapSlot) _exportSlot = -1;
+        bool fusionLocked = HasActiveFusion && (_fusionRequiredSlot is not null || _fusionSlotLockError is not null);
+        bool canSwapSlot = _source == Source.Costume && !fusionLocked
+                           && (HasActiveFusion || RecolorExporter.CanSwapSlot(_vfs, _settings.LastCharacter, _settings.LastCostume));
+        if (HasActiveFusion && _fusionRequiredSlot is int lockedSlot)
+            _exportSlot = lockedSlot == _settings.LastCostume ? -1 : lockedSlot;
+        else if (!canSwapSlot)
+            _exportSlot = -1;
         var slots = _catalog.TryGetValue(_settings.LastCharacter, out var cl) ? cl.Where(c => c != _settings.LastCostume && c != 0).ToList() : [];
         string SlotName(int c) => c < 0 ? Loc.F("Same as now (costume {0})", _settings.LastCostume) : Loc.F("Costume {0}", c);
         Theme.Row(Loc.T("Costume slot"), 90);
@@ -153,8 +180,20 @@ public sealed partial class ViewerApp
         ImGui.EndDisabled();
         Theme.HelpTip(Loc.T(canSwapSlot
             ? "Which costume this mod replaces in game. Another slot moves the whole costume there (meshes, materials, textures, physics chains, color presets); the original slot stays as it is."
-            : "Slot swap is only available for third-party mods. Official game costumes from .pak cannot be moved to another slot (same-slot recolor is still available)."));
-        if (!canSwapSlot && _source == Source.Costume)
+            : "Official game meshes from .pak can only be exported to their own official costume slot (slot swap is only available when all meshes come from third-party mods)."));
+        if (HasActiveFusion && _fusionSlotLockError is not null)
+        {
+            ImGui.PushTextWrapPos(0);
+            ImGui.TextColored(Theme.Warn, Loc.T("Cannot export meshes combined from two different official DLC costumes."));
+            ImGui.PopTextWrapPos();
+        }
+        else if (HasActiveFusion && _fusionRequiredSlot is int reqSlot)
+        {
+            ImGui.PushTextWrapPos(0);
+            ImGui.TextColored(Theme.TextDim, Loc.F("Includes official Costume {0} mesh (.pak): export is locked to Costume {0}.", reqSlot));
+            ImGui.PopTextWrapPos();
+        }
+        else if (!canSwapSlot && _source == Source.Costume)
         {
             ImGui.PushTextWrapPos(0);
             ImGui.TextColored(Theme.TextDim, Loc.T("Official costume (.pak): slot swap is disabled; same-slot recolor is available."));
@@ -175,12 +214,12 @@ public sealed partial class ViewerApp
             _exportDirPick = null;
         }
         ImGui.Spacing();
-        bool can = (n > 0 || skinOn || _exportSlot >= 0) && _modName.Trim().Length > 0 && _source == Source.Costume && _loading is null;
+        bool can = (n > 0 || skinOn || _exportSlot >= 0 || HasActiveFusion) && _fusionSlotLockError is null && _modName.Trim().Length > 0 && _source == Source.Costume && _loading is null && !FusionBusy;
         ImGui.BeginDisabled(!can);
         if (Theme.PrimaryButton(Loc.T("Export mod") + "##export", new Vector2(-1, 38))) _shotPending = true;   // screenshot next frame, then export
         ImGui.EndDisabled();
         ImGui.EndDisabled();
-        if (n == 0 && !skinOn && _exportSlot < 0) ImGui.TextDisabled(Loc.T("Recolor something first (Recolor tab)"));
+        if (n == 0 && !skinOn && _exportSlot < 0 && !HasActiveFusion) ImGui.TextDisabled(Loc.T("Edit materials or fuse an outfit first (Outfit Fusion / Edit tab)"));
 
         // Progress and result
         if (_export is not null || _exportLog.Count > 0)
@@ -230,12 +269,17 @@ public sealed partial class ViewerApp
 
     private void StartExport(byte[]? screenshot)
     {
-        if (_vfs is null || _model.Edits is null || Exporting) return;
+        var vfs = ActiveVfs;
+        if (vfs is null || _model.Edits is null || Exporting) return;
         var edits = _model.Edits.ToDictionary(kv => kv.Key, kv => kv.Value.Clone());
         var preset = _settings.LastColor >= 0 ? CostumeColorPreset.PresetPath(_settings.LastCharacter, _settings.LastCostume, _settings.LastColor) : null;
-        var req = new ExportRequest(_vfs, _settings.LastCharacter, _settings.LastCostume, preset, edits, _exportDir, _modName.Trim(),
-            _modAuthor.Trim(), _modDesc.Trim(), screenshot, _includeImported, (ExportFormat)_exportFormat, _exportSlot >= 0 ? _exportSlot : null,
-            _edits.AllPresetColors(_settings.LastCharacter, _settings.LastCostume, _activeModId));
+        int? targetSlot = HasActiveFusion && _fusionRequiredSlot is int reqSlot
+            ? (reqSlot == _settings.LastCostume ? null : reqSlot)
+            : (_exportSlot >= 0 ? _exportSlot : null);
+        var req = new ExportRequest(vfs, _settings.LastCharacter, _settings.LastCostume, preset, edits, _exportDir, _modName.Trim(),
+            _modAuthor.Trim(), _modDesc.Trim(), screenshot, _includeImported || HasActiveFusion, (ExportFormat)_exportFormat, targetSlot,
+            _edits.AllPresetColors(_settings.LastCharacter, _settings.LastCostume, _activeModId),
+            HasFusion: HasActiveFusion, FusionRequiredSlot: _fusionRequiredSlot, FusionSlotLockError: _fusionSlotLockError, FusionPartNumber: _fusionPartNumber);
         lock (_exportLog) _exportLog.Clear();
         _lastExport = null;
         _edits.SaveIfChanged(force: true);
@@ -280,36 +324,83 @@ public sealed partial class ViewerApp
         catch (Exception ex) { _status = Loc.F("Import failed: {0}", ex.Message); }
     }
 
-    private void ApplyImport()
+    private bool ImportOverlayFilter(string vpath)
+    {
+        var p = vpath.Replace('\\', '/');
+        if (!_importIncludeColors && p.Contains("_cmd_", StringComparison.OrdinalIgnoreCase) && p.EndsWith(".user.2", StringComparison.OrdinalIgnoreCase))
+            return false;
+        var pm = EsfPartFolder().Match(p);
+        if (pm.Success)
+        {
+            return pm.Groups[1].Value switch
+            {
+                "00" => _importIncludeHead,
+                "01" => _importIncludeBody,
+                "02" => _importIncludeHair,
+                _ => true,
+            };
+        }
+        var cm = EsfPartChain().Match(p);
+        if (cm.Success)
+        {
+            return cm.Groups[1].Value switch
+            {
+                "00" => _importIncludeHead,
+                "01" => _importIncludeBody,
+                "02" => _importIncludeHair,
+                _ => true,
+            };
+        }
+        return true;
+    }
+
+    private void ApplyImport(bool jumpToCostume = true)
     {
         if (_vfs is null || _importOptions.Count == 0) return;
+        ClearFusion(reload: false);
         var dirs = _importOptions.Where((_, i) => _importOn[i]).ToList();
-        _vfs.SetOverlay(dirs);
+        bool hasFilter = !_importIncludeBody || !_importIncludeHair || !_importIncludeHead || !_importIncludeColors;
+        _vfs.SetOverlay(dirs, hasFilter ? ImportOverlayFilter : null);
         _catalog = CostumeScanner.Scan(_vfs);
-        // Jump to the costume the mod changes most (by the esf###/### folders of its files)
-        var guess = dirs.SelectMany(d => Directory.EnumerateFiles(d, "*", SearchOption.AllDirectories))
-            .Select(f => EsfFolder().Match(f.Replace('\\', '/')))
-            .Where(m => m.Success)
-            .GroupBy(m => (int.Parse(m.Groups[1].Value), int.Parse(m.Groups[2].Value)))
-            .OrderByDescending(g => g.Count()).Select(g => g.Key)
-            .FirstOrDefault(k => _catalog.TryGetValue(k.Item1, out var c) && c.Contains(k.Item2), (-1, -1));
-        if (guess.Item1 >= 0) LoadCostume(guess.Item1, guess.Item2, frame: true);
-        else Reload();
+        if (jumpToCostume)
+        {
+            // Jump to the costume the mod changes most (by the esf###/### folders of its files)
+            var guess = dirs.SelectMany(d => Directory.EnumerateFiles(d, "*", SearchOption.AllDirectories))
+                .Select(f => EsfFolder().Match(f.Replace('\\', '/')))
+                .Where(m => m.Success)
+                .GroupBy(m => (int.Parse(m.Groups[1].Value), int.Parse(m.Groups[2].Value)))
+                .OrderByDescending(g => g.Count()).Select(g => g.Key)
+                .FirstOrDefault(k => _catalog.TryGetValue(k.Item1, out var c) && c.Contains(k.Item2), (-1, -1));
+            if (guess.Item1 >= 0) LoadCostume(guess.Item1, guess.Item2, frame: true);
+            else Reload();
+        }
+        else
+        {
+            Reload();
+        }
         _status = Loc.F("Imported: {0}", _importName ?? "");
     }
 
     private void RemoveImport()
     {
         if (_vfs is null) return;
+        ClearFusion(reload: false);
         _vfs.SetOverlay(null);
         _importName = null;
         _importOptions = [];
+        _importIncludeBody = _importIncludeHair = _importIncludeHead = _importIncludeColors = true;
         _catalog = CostumeScanner.Scan(_vfs);
         Reload();
     }
 
     [GeneratedRegex(@"/esf(\d{3})/(\d{3})/", RegexOptions.IgnoreCase)]
     private static partial Regex EsfFolder();
+
+    [GeneratedRegex(@"/esf\d{3}/\d{3}/(\d{2})/", RegexOptions.IgnoreCase)]
+    private static partial Regex EsfPartFolder();
+
+    [GeneratedRegex(@"esf\d{3}_\d{3}_(\d{2})_chain\.chain\.52$", RegexOptions.IgnoreCase)]
+    private static partial Regex EsfPartChain();
 
     private static string SafeName(string s)
     {

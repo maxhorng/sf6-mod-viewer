@@ -12,7 +12,8 @@ namespace SF6Viewer.App.Editing;
 public sealed record ExportRequest(
     GameFileSystem Vfs, int Character, int Costume, string? PresetPath, IReadOnlyDictionary<string, MaterialEdit> Edits,
     string OutputFolder, string ModName, string Author, string Description, byte[]? ScreenshotPng, bool IncludeModFiles, ExportFormat Format = ExportFormat.Auto,
-    int? TargetCostume = null, IReadOnlyDictionary<int, Dictionary<string, Vector3>>? PresetColors = null);
+    int? TargetCostume = null, IReadOnlyDictionary<int, Dictionary<string, Vector3>>? PresetColors = null,
+    bool HasFusion = false, int? FusionRequiredSlot = null, string? FusionSlotLockError = null, int FusionPartNumber = 1);
 
 /// <summary>Folder = loose files for Fluffy; Pak = one .pak (Fluffy installs it as the newest patch pak, so it wins over
 /// pak-installed mods); Auto = a pak when the costume comes from a pak mod, otherwise a folder</summary>
@@ -61,13 +62,21 @@ public static class RecolorExporter
         try
         {
             var vfs = r.Vfs;
+            if (r.HasFusion && !string.IsNullOrEmpty(r.FusionSlotLockError))
+            {
+                Log(r.FusionSlotLockError);
+                return new(false, null, null, log);
+            }
+            if (r.HasFusion && r.FusionRequiredSlot is int reqSlot)
+                r = r with { TargetCostume = reqSlot == r.Costume ? null : reqSlot };
             if (r.TargetCostume == r.Costume) r = r with { TargetCostume = null };
-            if (r.TargetCostume is not null && !CanSwapSlot(vfs, r.Character, r.Costume))
+            bool allowedOfficialFusionTarget = r.HasFusion && r.FusionRequiredSlot is int rs && r.TargetCostume == rs;
+            if (r.TargetCostume is not null && !allowedOfficialFusionTarget && !CanSwapSlot(vfs, r.Character, r.Costume))
             {
                 Log(Loc("Cannot move an official game costume to another slot. Slot swap is only available for third-party mods."));
                 return new(false, null, null, log);
             }
-            if (r.TargetCostume is not null) r = r with { IncludeModFiles = true };   // the new slot needs every file of the costume
+            if (r.TargetCostume is not null || r.HasFusion) r = r with { IncludeModFiles = true };   // the new slot / fusion needs every file of the costume
             string slug = Slug(r.ModName);
             string modDir = Path.Combine(r.OutputFolder, SafeFolderName(r.ModName));
             // Replace only our own previous export of the same name (it has the marker file); never a folder the user
@@ -87,7 +96,7 @@ public static class RecolorExporter
             if (r.IncludeModFiles && vfs.OverlayDirs.Count > 0)
             {
                 Log(Loc("Copying the imported mod's files..."));
-                foreach (var ov in vfs.OverlayDirs.Reverse()) CopyTree(ov, modDir);   // the first option wins, as in the viewer
+                foreach (var ov in vfs.OverlayDirs.Reverse()) CopyTree(ov, modDir, vfs.IsOverlayAllowed);   // the first option wins, as in the viewer
                 // (an imported mod's .pak files aren't copied: the files the costume uses from them are, below)
             }
 
@@ -153,7 +162,7 @@ public static class RecolorExporter
             // Skin shine / sweat: the Roughness and Sweat_Rate of every skin material (body and face shaders; not hair)
             var skin = r.Edits.TryGetValue(MaterialEditStore.SkinKey, out var se) && se.Enabled ? se : null;
             List<CpuPart> skinParts = skin is null ? [] : model.Parts.Where(p => mdfs.ContainsKey(p) && p.Materials.Any(m => m.Skin)).ToList();
-            if (edited.Count == 0 && skinParts.Count == 0 && seeThrough.Count == 0 && r.TargetCostume is null && (r.PresetColors is null || r.PresetColors.Count == 0)) { Log(Loc("Nothing to export: no recolored material (Recolor tab).")); return new(false, null, null, log); }
+            if (edited.Count == 0 && skinParts.Count == 0 && seeThrough.Count == 0 && r.TargetCostume is null && !r.HasFusion && (r.PresetColors is null || r.PresetColors.Count == 0)) { Log(Loc("Nothing to export: no recolored material (Recolor tab).")); return new(false, null, null, log); }
 
             var replace = new Dictionary<string, string>(relocated, StringComparer.OrdinalIgnoreCase);
             string NewPath(string old)
@@ -575,7 +584,9 @@ public static class RecolorExporter
             }
 
             // 3b. Another costume slot: everything moves to that slot's paths
-            if (r.TargetCostume is int target) MoveToSlot(vfs, r.Character, r.Costume, target, parts, modDir, Log);
+            if (r.TargetCostume is int target)
+                MoveToSlot(vfs, r.Character, r.Costume, target, parts, modDir, Log,
+                    fusionKeepTargetSlotMeta: allowedOfficialFusionTarget, fusionPartNumber: r.FusionPartNumber);
 
             // Every texture the exported materials use must exist (in the export or the game), or the part shows white in game
             foreach (var missing in MissingTextures(vfs, modDir))
@@ -693,13 +704,57 @@ public static class RecolorExporter
     ///   - the materials then point at the moved textures. Textures of the game itself stay where they are.
     /// The source slot is left as it was.
     /// </summary>
-    private static void MoveToSlot(GameFileSystem vfs, int ch, int source, int target, List<CostumePart> parts, string modDir, Action<string> log)
+    private static void MoveToSlot(GameFileSystem vfs, int ch, int source, int target, List<CostumePart> parts, string modDir, Action<string> log,
+        bool fusionKeepTargetSlotMeta = false, int fusionPartNumber = 1)
     {
         log(string.Format(Loc("Moving the costume to slot {0:000}..."), target));
         string from = $"esf{ch:000}_{source:000}_", to = $"esf{ch:000}_{target:000}_";
         string Rename(string rel) => rel.Replace(from, to, StringComparison.OrdinalIgnoreCase);
         string Local(string rel) => Path.Combine(modDir, rel.Replace('/', Path.DirectorySeparatorChar));
         string Rel(string file) => Path.GetRelativePath(modDir, file).Replace('\\', '/');
+
+        // When exporting a fusion into an official target slot (e.g. Mod 1 C1 body + Vanilla C2 dress -> C2),
+        // drop source slot's presets and unrelated parts so the target slot keeps its own official scene,
+        // Havok cloth physics, head/hair, and Color 1-10 presets.
+        if (fusionKeepTargetSlotMeta)
+        {
+            string keepPartSeg = $"/{fusionPartNumber:00}/";
+            string keepChain = $"esf{ch:000}_{source:000}_{fusionPartNumber:00}_chain.chain.52";
+            string keepHavok = $"esf{ch:000}_{source:000}_{fusionPartNumber:00}.havokcloth.1.x64";
+            string srcSlotDir = Local(SlotDir(ch, source));
+            if (Directory.Exists(srcSlotDir))
+            {
+                foreach (var f in Directory.EnumerateFiles(srcSlotDir, "*", SearchOption.AllDirectories).ToList())
+                {
+                    var rel = Rel(f);
+                    var fname = Path.GetFileName(rel);
+                    bool keep = rel.Contains(keepPartSeg, StringComparison.OrdinalIgnoreCase)
+                             || rel.Contains("/mvrecolor/", StringComparison.OrdinalIgnoreCase)
+                             || rel.Contains("/mvfusion/", StringComparison.OrdinalIgnoreCase)
+                             || fname.Equals(keepChain, StringComparison.OrdinalIgnoreCase)
+                             || fname.Equals(keepHavok, StringComparison.OrdinalIgnoreCase);
+                    if (!keep)
+                        try { File.Delete(f); } catch { }
+                }
+            }
+            // Also drop any shared 000/ head or hair files from the source costume so the target slot keeps its own head/hair
+            string sharedDir = Local(SlotDir(ch, 0));
+            if (Directory.Exists(sharedDir))
+            {
+                foreach (var f in Directory.EnumerateFiles(sharedDir, "*", SearchOption.AllDirectories).ToList())
+                {
+                    var rel = Rel(f);
+                    if (!rel.Contains(keepPartSeg, StringComparison.OrdinalIgnoreCase))
+                        try { File.Delete(f); } catch { }
+                }
+                if (!Directory.EnumerateFiles(sharedDir, "*", SearchOption.AllDirectories).Any())
+                    try { Directory.Delete(sharedDir, true); } catch { }
+            }
+            // Also drop any source-slot scene (.scn.20) copied from an imported mod so we don't overwrite another costume's scene
+            string charParamDir = Local($"natives/stm/product/charparam/esf/esf{ch:000}");
+            if (Directory.Exists(charParamDir))
+                try { Directory.Delete(charParamDir, true); } catch { }
+        }
 
         // 1. Files already in the export under the source slot → the target slot
         var moved = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);   // old relative path → new
@@ -718,40 +773,43 @@ public static class RecolorExporter
             Directory.Delete(dir, true);
         }
 
-        // 2. Each part's mesh, material and chain at the target slot's own paths (from the export when it has them)
-        void Put(string? fromRel, string toRel, bool removeFrom = false)
+        if (!fusionKeepTargetSlotMeta)
         {
-            if (fromRel is null || File.Exists(Local(toRel))) return;
-            fromRel = fromRel.Replace('\\', '/');
-            byte[]? bytes = File.Exists(Local(fromRel)) ? File.ReadAllBytes(Local(fromRel)) : vfs.ReadFile(fromRel);
-            if (bytes is null) return;
-            Directory.CreateDirectory(Path.GetDirectoryName(Local(toRel))!);
-            File.WriteAllBytes(Local(toRel), bytes);
-            // A shared material the export patched (e.g. 000's head) would recolor every costume using it: only the target gets it
-            if (removeFrom && File.Exists(Local(fromRel))) File.Delete(Local(fromRel));
-        }
-        foreach (var part in parts)
-        {
-            int p = int.Parse(part.Label[..2]);
-            string mesh = CostumeScanner.MeshPath(ch, target, p);
-            Put(moved.ContainsKey(part.MeshPath) ? null : part.MeshPath, mesh);
-            string mdf = CostumeScanner.MdfPath(ch, target, p);
-            string? srcMdf = part.MdfPath ?? CostumeScanner.MdfPath(ch, source, p);
-            Put(moved.ContainsKey(srcMdf) ? null : srcMdf, mdf, removeFrom: !srcMdf.StartsWith(SlotDir(ch, source), StringComparison.OrdinalIgnoreCase));
-            // Physics chain next to the mesh or one folder up
-            var m = part.MeshPath.Replace('\\', '/');
-            string dir = m[..m.LastIndexOf('/')], stem = Path.GetFileName(m)[..Path.GetFileName(m).IndexOf(".mesh", StringComparison.OrdinalIgnoreCase)];
-            string tdir = mesh[..mesh.LastIndexOf('/')], tstem = $"esf{ch:000}_{target:000}_{p:00}";
-            foreach (var (cand, dest) in new[] { ($"{dir}/{stem}_chain.chain.52", $"{tdir}/{tstem}_chain.chain.52"),
-                                                 ($"{dir[..dir.LastIndexOf('/')]}/{stem}_chain.chain.52", $"{tdir[..tdir.LastIndexOf('/')]}/{tstem}_chain.chain.52") })
-                if (!moved.ContainsKey(cand) && vfs.Exists(cand)) Put(cand, dest);
-        }
-        // 3. Color presets: the target slot's color numbers show this costume's colors
-        foreach (var name in Enumerable.Range(0, 31).Select(n => $"cmd_{n:000}")
-                     .Concat(Enumerable.Range(1, 10).SelectMany(n => new[] { $"cmd_dx_{n:000}", $"cmd_ex_{n:000}" })))
-        {
-            string src = $"{SlotDir(ch, source)}esf{ch:000}_{source:000}_{name}.user.2";
-            if (!moved.ContainsKey(src) && vfs.Exists(src)) Put(src, $"{SlotDir(ch, target)}esf{ch:000}_{target:000}_{name}.user.2");
+            // 2. Each part's mesh, material and chain at the target slot's own paths (from the export when it has them)
+            void Put(string? fromRel, string toRel, bool removeFrom = false)
+            {
+                if (fromRel is null || File.Exists(Local(toRel))) return;
+                fromRel = fromRel.Replace('\\', '/');
+                byte[]? bytes = File.Exists(Local(fromRel)) ? File.ReadAllBytes(Local(fromRel)) : vfs.ReadFile(fromRel);
+                if (bytes is null) return;
+                Directory.CreateDirectory(Path.GetDirectoryName(Local(toRel))!);
+                File.WriteAllBytes(Local(toRel), bytes);
+                // A shared material the export patched (e.g. 000's head) would recolor every costume using it: only the target gets it
+                if (removeFrom && File.Exists(Local(fromRel))) File.Delete(Local(fromRel));
+            }
+            foreach (var part in parts)
+            {
+                int p = int.Parse(part.Label[..2]);
+                string mesh = CostumeScanner.MeshPath(ch, target, p);
+                Put(moved.ContainsKey(part.MeshPath) ? null : part.MeshPath, mesh);
+                string mdf = CostumeScanner.MdfPath(ch, target, p);
+                string? srcMdf = part.MdfPath ?? CostumeScanner.MdfPath(ch, source, p);
+                Put(moved.ContainsKey(srcMdf) ? null : srcMdf, mdf, removeFrom: !srcMdf.StartsWith(SlotDir(ch, source), StringComparison.OrdinalIgnoreCase));
+                // Physics chain next to the mesh or one folder up
+                var m = part.MeshPath.Replace('\\', '/');
+                string dir = m[..m.LastIndexOf('/')], stem = Path.GetFileName(m)[..Path.GetFileName(m).IndexOf(".mesh", StringComparison.OrdinalIgnoreCase)];
+                string tdir = mesh[..mesh.LastIndexOf('/')], tstem = $"esf{ch:000}_{target:000}_{p:00}";
+                foreach (var (cand, dest) in new[] { ($"{dir}/{stem}_chain.chain.52", $"{tdir}/{tstem}_chain.chain.52"),
+                                                     ($"{dir[..dir.LastIndexOf('/')]}/{stem}_chain.chain.52", $"{tdir[..tdir.LastIndexOf('/')]}/{tstem}_chain.chain.52") })
+                    if (!moved.ContainsKey(cand) && vfs.Exists(cand)) Put(cand, dest);
+            }
+            // 3. Color presets: the target slot's color numbers show this costume's colors
+            foreach (var name in Enumerable.Range(0, 31).Select(n => $"cmd_{n:000}")
+                         .Concat(Enumerable.Range(1, 10).SelectMany(n => new[] { $"cmd_dx_{n:000}", $"cmd_ex_{n:000}" })))
+            {
+                string src = $"{SlotDir(ch, source)}esf{ch:000}_{source:000}_{name}.user.2";
+                if (!moved.ContainsKey(src) && vfs.Exists(src)) Put(src, $"{SlotDir(ch, target)}esf{ch:000}_{target:000}_{name}.user.2");
+            }
         }
 
         // 4. Materials at the target slot point at the moved textures (resource paths: no natives/stm/, no streaming/, no version)
@@ -774,6 +832,12 @@ public static class RecolorExporter
                 var (data, n) = Mdf2Patcher.ReplaceTextures(File.ReadAllBytes(f), texMap);
                 if (n > 0) { File.WriteAllBytes(f, data); fixedMdf++; }
             }
+
+        if (fusionKeepTargetSlotMeta)
+        {
+            log(string.Format(Loc("Slot {0:000}: {1} fused files moved, materials updated: {2} (target slot's official scene, physics and presets preserved)."), target, moved.Count, fixedMdf));
+            return;
+        }
 
         // 5. The costume's scene (CharParam/esf/esfCCC/esfCCCvNN.scn): it names the meshes the game loads (own head and
         //    hair or the shared 000 ones) and the costume's physics: cloth simulation, joint drivers, chains, shape data.
@@ -955,8 +1019,9 @@ public static class RecolorExporter
         foreach (var p in parts)
         {
             used.Add(p.MeshPath);
-            if (p.MdfPath is not null) used.Add(p.MdfPath);
+            used.Add(p.MdfPath ?? Sf6Paths.MdfForMesh(p.MeshPath));
         }
+        foreach (var mp in vfs.MemoryOverlayPaths) used.Add(mp);
         foreach (var mats in mdfs)
             foreach (var m in mats)
                 foreach (var t in m.Textures)
@@ -1030,7 +1095,7 @@ public static class RecolorExporter
             if (path.Contains("/mvrecolor/", StringComparison.OrdinalIgnoreCase)) continue;   // other recolor exports
             if (vfs.Locate(path) is not { } loc || !vfs.IsModFile(loc)) continue;
             var dest = Path.Combine(modDir, path.Replace('/', Path.DirectorySeparatorChar));
-            if (File.Exists(dest)) continue;                                                // an imported mod's copy is there already
+            if (loc.Origin != FileOrigin.Memory && File.Exists(dest)) continue;             // an imported mod's copy is there already (fused memory files always win)
             Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
             if (loc.Origin == FileOrigin.Loose) File.Copy(loc.Container, dest);
             else if (vfs.ReadFile(path) is { } bytes) File.WriteAllBytes(dest, bytes);
@@ -1236,12 +1301,13 @@ public static class RecolorExporter
         return s.Length == 0 ? "SF6 Recolor" : s;
     }
 
-    private static void CopyTree(string from, string to)
+    private static void CopyTree(string from, string to, Func<string, bool>? allow = null)
     {
         foreach (var f in Directory.EnumerateFiles(from, "*", SearchOption.AllDirectories))
         {
             var rel = Path.GetRelativePath(from, f);
             if (rel.Equals("modinfo.ini", StringComparison.OrdinalIgnoreCase) || rel.EndsWith(".pak", StringComparison.OrdinalIgnoreCase)) continue;
+            if (allow is not null && !allow(rel.Replace('\\', '/'))) continue;
             var dst = Path.Combine(to, rel);
             Directory.CreateDirectory(Path.GetDirectoryName(dst)!);
             File.Copy(f, dst, true);

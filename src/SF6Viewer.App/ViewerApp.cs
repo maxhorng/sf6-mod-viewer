@@ -179,17 +179,19 @@ public sealed partial class ViewerApp : IDisposable
     private void LoadCostume(int character, int costume, bool frame)
     {
         if (_vfs is null) return;
+        if (_fusionForKey >= 0 && _fusionForKey != character * 1000 + costume) ClearFusion(reload: false);
+        var vfs = ActiveVfs!;
         _settings.LastCharacter = character;
         _settings.LastCostume = costume;
         _source = Source.Costume;
-        _colors = CostumeColorPreset.Available(_vfs, character, costume);
+        _colors = CostumeColorPreset.Available(vfs, character, costume);
         _anim.SetCharacter(_vfs, character);
         // Keep the current color number; if this costume doesn't have it, use Color 1 (or the first one)
         if (_settings.LastColor >= 0 && !_colors.Contains(_settings.LastColor))
             _settings.LastColor = _colors.Contains(1) ? 1 : _colors.Count > 0 ? _colors[0] : -1;
         var preset = _settings.LastColor >= 0 ? CostumeColorPreset.PresetPath(character, costume, _settings.LastColor) : null;
-        var parts = CostumeScanner.Resolve(_vfs, character, costume);
-        _activeModId = MaterialEditStore.ModFingerprint(_vfs, parts);
+        var parts = CostumeScanner.Resolve(vfs, character, costume);
+        _activeModId = MaterialEditStore.ModFingerprint(vfs, parts);
         _model.Edits = _edits.For(MaterialEditStore.CostumeKey(character, costume, _activeModId));
         StartLoad(parts, frame, preset);
     }
@@ -213,7 +215,8 @@ public sealed partial class ViewerApp : IDisposable
         if (_loading is not null) { _reloadQueued = true; return; }
         if (parts.Count == 0) { _status = Loc.T("No model files for this costume"); return; }
 
-        var vfs = _vfs;
+        var vfs = ActiveVfs;
+        if (vfs is null) return;
         var gpuKeys = _model.TextureKeys.ToHashSet();
         _frameOnLoad = frame;
         _loadTimer.Restart();
@@ -406,7 +409,7 @@ public sealed partial class ViewerApp : IDisposable
     private string _search = "";
     /// <summary>--uishot: open this tab (char, motion, look, tools)</summary>
     public string? ForceTab { get; set; }
-    private ImGuiTabItemFlags TabFlags(string id) => ForceTab == id ? ImGuiTabItemFlags.SetSelected : ImGuiTabItemFlags.None;
+    private ImGuiTabItemFlags TabFlags(string id) => (ForceTab == id || _pendingTab == id) ? ImGuiTabItemFlags.SetSelected : ImGuiTabItemFlags.None;
 
     /// <summary>Side panel (left, full height) with tabs, plus hints over the 3D view.</summary>
     public void DrawUi()
@@ -421,14 +424,17 @@ public sealed partial class ViewerApp : IDisposable
                                | ImGuiWindowFlags.NoCollapse | ImGuiWindowFlags.NoBringToFrontOnFocus | ImGuiWindowFlags.NoScrollbar);
 
         DrawHeader();
+        if (EditorMode) PollFusion();
         if (ImGui.BeginTabBar("tabs", ImGuiTabBarFlags.FittingPolicyResizeDown))
         {
             bool recolorOpen = false;
+            bool fusionOpen = false;
             if (EditorMode)
             {
-                // Mod color editor window: the workflow tabs first
+                // Mod editor window: the workflow tabs first
                 if (Theme.Tab(Loc.T("Mod") + "##tmod", TabFlags("mod"))) { Scroll("x", DrawModTab); ImGui.EndTabItem(); }
-                if (Theme.Tab(Loc.T("Recolor") + "##trecolor", TabFlags("recolor"))) { Scroll("r", DrawRecolorTab); ImGui.EndTabItem(); recolorOpen = true; }
+                if (Theme.Tab(Loc.T("Fusion") + "##tfusion", TabFlags("fusion"))) { Scroll("f", DrawFusionTab); ImGui.EndTabItem(); fusionOpen = true; }
+                if (Theme.Tab(Loc.T("Edit") + "##trecolor", TabFlags("recolor"))) { Scroll("r", DrawRecolorTab); ImGui.EndTabItem(); recolorOpen = true; }
                 if (Theme.Tab(Loc.T("Character") + "##tchar", TabFlags("char"))) { Scroll("c", DrawCharacterTab); ImGui.EndTabItem(); }
                 if (Theme.Tab(Loc.T("Look") + "##tlook", TabFlags("look"))) { Scroll("l", DrawLook); ImGui.EndTabItem(); }
             }
@@ -437,17 +443,20 @@ public sealed partial class ViewerApp : IDisposable
                 if (Theme.Tab(Loc.T("Character") + "##tchar", TabFlags("char"))) { Scroll("c", DrawCharacterTab); ImGui.EndTabItem(); }
                 if (Theme.Tab(Loc.T("Motion") + "##tmot", TabFlags("motion"))) { Scroll("m", () => { _anim.DrawUi(_vfs, _model.Skeleton); DrawPhysics(); }); ImGui.EndTabItem(); }
                 if (Theme.Tab(Loc.T("Look") + "##tlook", TabFlags("look"))) { Scroll("l", DrawLook); ImGui.EndTabItem(); }
-                if (Theme.Tab(Loc.T("Recolor") + "##trecolor", TabFlags("recolor"))) { Scroll("r", DrawRecolorTab); ImGui.EndTabItem(); recolorOpen = true; }
+                if (Theme.Tab(Loc.T("Edit") + "##trecolor", TabFlags("recolor"))) { Scroll("r", DrawRecolorTab); ImGui.EndTabItem(); recolorOpen = true; }
                 if (Theme.Tab(Loc.T("Tools") + "##ttools", _vfs is null && ForceTab is null ? ImGuiTabItemFlags.SetSelected : TabFlags("tools")))
                 { Scroll("t", DrawTools); ImGui.EndTabItem(); }
             }
-            if (!recolorOpen) _model.Highlight = null;
+            if (!recolorOpen && !fusionOpen) _model.Highlight = null;
+            _pendingTab = null;
             ImGui.EndTabBar();
         }
-        // Desktop pet: a big card always at the bottom of the panel (not in the editor window)
+        // Standalone Mod Editor + Desktop Pet launcher cards at the bottom of the main viewer panel
         if (!EditorMode)
         {
-            ImGui.SetCursorPosY(ImGui.GetWindowHeight() - ImGui.GetStyle().WindowPadding.Y - PetCardHeight);
+            float bottomH = EditorCardHeight + PetCardHeight + ImGui.GetStyle().ItemSpacing.Y;
+            ImGui.SetCursorPosY(ImGui.GetWindowHeight() - ImGui.GetStyle().WindowPadding.Y - bottomH);
+            DrawEditorCard();
             DrawPetCard();
         }
         ImGui.End();
@@ -493,7 +502,40 @@ public sealed partial class ViewerApp : IDisposable
         if (!open) _previousCrash = null;
     }
 
+    private const float EditorCardHeight = 46;
     private const float PetCardHeight = 80;
+
+    private void DrawEditorCard()
+    {
+        var pos = ImGui.GetCursorScreenPos();
+        var size = new Vector2(ImGui.GetContentRegionAvail().X, EditorCardHeight);
+        bool enabled = _vfs is not null && _loading is null;
+        bool clicked = ImGui.InvisibleButton("##editorcard", size) && enabled;
+        bool hover = ImGui.IsItemHovered() && enabled, active = ImGui.IsItemActive() && enabled;
+        if (hover) ImGui.SetMouseCursor(ImGuiMouseCursor.Hand);
+        Theme.HelpTip(Loc.T("A separate window: import mods, fuse outfits, edit colors/opacity, and export as a Fluffy Mod Manager mod"));
+
+        var dl = ImGui.GetWindowDrawList();
+        var baseCol = new Vector4(0.18f, 0.42f, 0.72f, 1f);
+        var hoverCol = new Vector4(0.24f, 0.50f, 0.82f, 1f);
+        var bg = !enabled ? new Vector4(0.2f, 0.21f, 0.24f, 1f) : active ? baseCol * new Vector4(0.85f, 0.85f, 0.85f, 1f)
+                 : hover ? hoverCol : baseCol;
+        dl.AddRectFilled(pos, pos + size, ImGui.GetColorU32(bg), 10);
+        dl.AddRectFilled(pos, pos + new Vector2(size.X, size.Y * 0.5f), ImGui.GetColorU32(new Vector4(1, 1, 1, 0.06f)), 10, ImDrawFlags.RoundCornersTop);
+
+        var text = new Vector4(1, 1, 1, enabled ? 1f : 0.45f);
+        ImGui.PushFont(Theme.Title);
+        var title = Loc.T("Mod Editor");
+        var tSize = ImGui.CalcTextSize(title);
+        dl.AddText(pos + new Vector2(18, (size.Y - tSize.Y) * 0.5f), ImGui.GetColorU32(text), title);
+        ImGui.PopFont();
+
+        var sub = Loc.T("Import / Fusion / Export");
+        var sSize = ImGui.CalcTextSize(sub);
+        dl.AddText(pos + new Vector2(size.X - sSize.X - 16, (size.Y - sSize.Y) * 0.5f), ImGui.GetColorU32(text with { W = text.W * 0.85f }), sub);
+
+        if (clicked) LaunchEditor();
+    }
 
     private void DrawPetCard()
     {
@@ -529,7 +571,8 @@ public sealed partial class ViewerApp : IDisposable
 
     private void Scroll(string id, Action body)
     {
-        ImGui.BeginChild("scroll" + id, new Vector2(0, EditorMode ? 0 : -(PetCardHeight + ImGui.GetStyle().ItemSpacing.Y)), ImGuiChildFlags.None, ImGuiWindowFlags.None);
+        float reserve = EditorMode ? 0 : -(PetCardHeight + EditorCardHeight + ImGui.GetStyle().ItemSpacing.Y * 2);
+        ImGui.BeginChild("scroll" + id, new Vector2(0, reserve), ImGuiChildFlags.None, ImGuiWindowFlags.None);
         ImGui.PushStyleColor(ImGuiCol.ChildBg, new Vector4(0.12f, 0.125f, 0.145f, 1f));
         body();
         ImGui.PopStyleColor();
@@ -860,11 +903,7 @@ public sealed partial class ViewerApp : IDisposable
             }
             Theme.HelpTip(Loc.T("Copies the saved edits from the vanilla/legacy slot into this mod so you can keep editing them here."));
         }
-        if (!EditorMode)
-        {
-            if (Theme.PrimaryButton(Loc.T("Open the mod editor (import / export a mod)") + "##openeditor", new Vector2(-1, 34))) LaunchEditor();
-            Theme.HelpTip(Loc.T("A separate window: import a mod without installing it, recolor it, and save it as a mod for Fluffy Mod Manager"));
-        }
+        // (Mod Editor launcher is now a standalone card at the bottom of the main viewer panel)
 
         // Swatches: pick one, then click parts (or "Paint all clothes")
         ImGui.SeparatorText(Loc.T("Brush"));
@@ -1362,6 +1401,7 @@ public sealed partial class ViewerApp : IDisposable
     public void Dispose()
     {
         _settings.Save();
+        ClearFusion(reload: false);
         if (_texHandle != 0) _gl.DeleteTexture(_texHandle);
         _model.Dispose();
         _post.Dispose();
