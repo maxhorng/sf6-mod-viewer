@@ -671,9 +671,9 @@ public sealed unsafe class ModelRenderer : IDisposable
                 _gl.Uniform1(_uSurface, (int)mat.Surface);
                 string editKey = MaterialEditStore.MaterialKey(part.Label, mat.Name);
                 var edit = Edits is not null && Edits.TryGetValue(editKey, out var ed) && ed.Enabled ? ed : null;
-                // A loaded export of ours has the edit in its textures already: applying it again would double it
-                float opacity = edit is null || mat.AtosBaked ? 1 : Math.Clamp(edit.Opacity, 0, 1);
-                if (mat.AlbedoBaked) edit = null;
+                // A loaded export of ours: its old edits are in its textures, and edits are stored per mod fingerprint, so
+                // the edits found here are new ones made on top of the exported colors
+                float opacity = edit is null ? 1 : Math.Clamp(edit.Opacity, 0, 1);
                 _gl.Uniform1(_uEditMode, edit is null ? -1 : (int)edit.Mode);
                 if (edit is not null)
                 {

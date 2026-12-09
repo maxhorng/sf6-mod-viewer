@@ -976,8 +976,8 @@ public sealed partial class ViewerApp : IDisposable
                     _selectedMat = _selectedMat == key && _brush < 0 ? null : key;
                 }
                 if (ImGui.IsItemHovered()) hover = key;
-                if ((mat.AlbedoBaked || mat.AtosBaked) && e is { Enabled: true })
-                    Theme.HelpTip(Loc.T("This material comes from a mod exported by this program: its recolor is already in the texture, so it isn't applied a second time. To change it, turn that mod off (or remove the import) and edit the original."));
+                if (mat.AlbedoBaked || mat.AtosBaked)
+                    Theme.HelpTip(Loc.T("This material comes from a mod exported by this program. New edits are applied on top of its exported colors and opacity, and exporting again writes them into a new mod."));
 
                 if (_selectedMat == key && e is not null) DrawEditDetails(e);
                 else if (_selectedMat == key)

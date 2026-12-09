@@ -66,6 +66,17 @@ public static class CostumeScanner
             }
             if (costume == 0) continue;
 
+            // The costume's scene names the meshes the game loads: a borrowed part is the one it names, never a guess
+            if (SceneMesh(vfs, character, costume, p) is var (smesh, smdf) && vfs.Locate(smesh) is { } scLoc)
+            {
+                int scSource = int.Parse(smesh.Split('/')[^3]);
+                var scPreset = CostumeColorPreset.PresetPath(character, scSource, 1);
+                parts.Add(new CostumePart($"{PartLabel(p)} (from {scSource:000})", smesh, scLoc,
+                    smdf ?? FindSharedMdf(vfs, character, costume, p, scSource),
+                    scSource != 0 && vfs.Exists(scPreset) ? scPreset : null));
+                continue;
+            }
+
             var wanted = preset?.MaterialsFor(p) ?? [];
             int source = -1;
             if (wanted.Count > 0)
@@ -105,6 +116,51 @@ public static class CostumeScanner
             }
         }
         return parts;
+    }
+
+    /// <summary>
+    /// The mesh (and material) the costume's scene loads for part <paramref name="part"/> when it lives in another costume's
+    /// folder, or null. Scene esfCCCv(NN-1).scn.20, used only when it names this costume's body mesh.
+    /// </summary>
+    private static (string mesh, string? mdf)? SceneMesh(GameFileSystem vfs, int character, int costume, int part)
+    {
+        if (vfs.ReadFile($"natives/stm/product/charparam/esf/esf{character:000}/esf{character:000}v{costume - 1:00}.scn.20") is not { } scene) return null;
+        var strings = Utf16Strings(scene);
+        string body = $"/esf{character:000}/{costume:000}/01/esf{character:000}_{costume:000}_01.mesh";
+        if (!strings.Any(s => s.EndsWith(body, StringComparison.OrdinalIgnoreCase))) return null;
+        var rx = new System.Text.RegularExpressions.Regex($@"^@?product/model/esf/esf{character:000}/(\d{{3}})/{part:00}/esf{character:000}_\1_{part:00}\.mesh$",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        for (int i = 0; i < strings.Count; i++)
+        {
+            var m = rx.Match(strings[i]);
+            if (!m.Success || int.Parse(m.Groups[1].Value) == costume) continue;
+            string mesh = $"natives/stm/{strings[i].TrimStart('@')}.{Sf6Paths.MeshVersion}".ToLowerInvariant();
+            // The material the scene gives that mesh: the next .mdf2 named after it
+            string? mdf = null;
+            for (int j = i + 1; j < strings.Count && j <= i + 3; j++)
+                if (strings[j].EndsWith(".mdf2", StringComparison.OrdinalIgnoreCase))
+                {
+                    var cand = $"natives/stm/{strings[j]}.{Sf6Paths.Mdf2Version}".ToLowerInvariant();
+                    if (vfs.Exists(cand)) mdf = cand;
+                    break;
+                }
+            return (mesh, mdf);
+        }
+        return null;
+    }
+
+    private static List<string> Utf16Strings(byte[] d)
+    {
+        var list = new List<string>();
+        var sb = new System.Text.StringBuilder();
+        for (int i = 0; i + 1 < d.Length; i += 2)
+        {
+            char c = (char)(d[i] | d[i + 1] << 8);
+            if (c >= 0x20 && c < 0x7F) { sb.Append(c); continue; }
+            if (sb.Length >= 5) list.Add(sb.ToString());
+            sb.Clear();
+        }
+        return list;
     }
 
     private static readonly System.Text.RegularExpressions.Regex NeverColored =

@@ -96,7 +96,18 @@ public static class RecolorExporter
             if (r.IncludeModFiles && vfs.OverlayDirs.Count > 0)
             {
                 Log(Loc("Copying the imported mod's files..."));
-                foreach (var ov in vfs.OverlayDirs.Reverse()) CopyTree(ov, modDir, vfs.IsOverlayAllowed);   // the first option wins, as in the viewer
+                // Not another costume's files the imported mod carries (an earlier slot export, another costume's material or
+                // scene): they'd ship again in this export, and two Fluffy mods owning one file break each other
+                var otherSlot = new System.Text.RegularExpressions.Regex($@"/esf{r.Character:000}/(\d{{3}})/|esf{r.Character:000}v(\d{{2}})\.scn", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                bool OwnCostume(string rel)
+                {
+                    var m = otherSlot.Match(rel);
+                    if (!m.Success) return true;
+                    if (m.Groups[1].Success) { int c = int.Parse(m.Groups[1].Value); return c == r.Costume || c == 0; }
+                    return int.Parse(m.Groups[2].Value) == r.Costume - 1;
+                }
+                foreach (var ov in vfs.OverlayDirs.Reverse())   // the first option wins, as in the viewer
+                    CopyTree(ov, modDir, rel => vfs.IsOverlayAllowed(rel) && OwnCostume(rel));
                 // (an imported mod's .pak files aren't copied: the files the costume uses from them are, below)
             }
 
@@ -139,9 +150,7 @@ public static class RecolorExporter
                     if (m is not null && e.ChangesOpacity)
                     {
                         var atosBind = m.Textures.FirstOrDefault(t => AtosTypes.Any(ty => t.Type.Equals(ty, StringComparison.OrdinalIgnoreCase)) && !string.IsNullOrEmpty(t.Path));
-                        if (atosBind is not null && Baked(atosBind.Path))
-                            Log(string.Format(Loc("{0}: its opacity is already in the loaded exported mod; not applied again"), mat.Name));
-                        else if (atosBind is not null)
+                        if (atosBind is not null)
                             seeThrough.Add(new SeeThrough(part, i, mat, m, Math.Clamp(e.Opacity, 0, 1), atosBind.Type, atosBind.Path));
                         else if (FallbackAlphaProps.Any(p => m.Properties.ContainsKey(p)))
                             seeThrough.Add(new SeeThrough(part, i, mat, m, Math.Clamp(e.Opacity, 0, 1), null, null));
@@ -152,9 +161,8 @@ public static class RecolorExporter
                     var albedo = m?.FindTexture(ModelLoader.AlbedoTypes);
                     if (m is null || albedo is null || albedo.StartsWith("systems/", StringComparison.OrdinalIgnoreCase))
                     { Log(string.Format(Loc("{0}: skipped, no color texture"), mat.Name)); continue; }
-                    // A loaded export already has this color in its texture: painting it again would apply it twice (darker,
-                    // up to black). The preview doesn't apply it again either (ModelLoader.AlbedoBaked).
-                    if (Baked(albedo)) { Log(string.Format(Loc("{0}: its color is already in the loaded exported mod; not applied again"), mat.Name)); continue; }
+                    // A loaded export of ours is painted again on top of its exported texture: edits are stored per mod
+                    // fingerprint, so these are new edits, not the ones already baked in
                     edited.Add(new Edited(part, i, mat, m, e, albedo, Tex(m, "CustomizeColor_Mask"), Tex(m, "CustomizeColor_Mask2")));
                     if (mat.WholeTint && mat.Tint is { } t && t[0].W > 0 && hairNoted.Add(part.Label))
                         Log(string.Format(Loc("{0}: the color preset tints this hair as a whole; in game it still mixes with the preset color"), part.Label));
@@ -778,8 +786,14 @@ public static class RecolorExporter
             // 2. Each part's mesh, material and chain at the target slot's own paths (from the export when it has them)
             void Put(string? fromRel, string toRel, bool removeFrom = false)
             {
-                if (fromRel is null || File.Exists(Local(toRel))) return;
+                if (fromRel is null) return;
                 fromRel = fromRel.Replace('\\', '/');
+                if (File.Exists(Local(toRel)))
+                {
+                    // The target has its own copy already: another costume's file the export picked up still goes
+                    if (removeFrom && File.Exists(Local(fromRel))) File.Delete(Local(fromRel));
+                    return;
+                }
                 byte[]? bytes = File.Exists(Local(fromRel)) ? File.ReadAllBytes(Local(fromRel)) : vfs.ReadFile(fromRel);
                 if (bytes is null) return;
                 Directory.CreateDirectory(Path.GetDirectoryName(Local(toRel))!);
@@ -941,6 +955,8 @@ public static class RecolorExporter
         Directory.CreateDirectory(Path.GetDirectoryName(sceneOut)!);
         File.WriteAllBytes(sceneOut, scene);
         written++;
+        // The source costume's own scene (copied from an installed or imported mod) stays out: the export changes only the target
+        if (!srcScene.Equals(dstScene, StringComparison.OrdinalIgnoreCase) && File.Exists(local(srcScene))) File.Delete(local(srcScene));
         if (vfs.Locate(dstScene) is { } dl && vfs.IsModFile(dl))
             log(string.Format(Loc("Note: another installed mod also changes {0}; turn it off in Fluffy or the two will conflict."), Path.GetFileName(dstScene)));
         log(string.Format(Loc("Costume scene and physics: {0} files (head, hair, cloth and joint physics of {1:000})."), written, source));
@@ -1021,7 +1037,13 @@ public static class RecolorExporter
             used.Add(p.MeshPath);
             used.Add(p.MdfPath ?? Sf6Paths.MdfForMesh(p.MeshPath));
         }
-        foreach (var mp in vfs.MemoryOverlayPaths) used.Add(mp);
+        // An imported mod's files: only this costume's own (its folders and its scene). An imported slot-swap or another
+        // costume's material in the zip would otherwise ship again in every export, and two Fluffy mods owning the same
+        // file break each other when one is turned off
+        string ownScene = $"natives/stm/product/charparam/esf/esf{ch:000}/esf{ch:000}v{co - 1:00}.scn.20";
+        foreach (var mp in vfs.MemoryOverlayPaths)
+            if (mp.Contains($"/esf{ch:000}/{co:000}/", StringComparison.OrdinalIgnoreCase) || mp.Equals(ownScene, StringComparison.OrdinalIgnoreCase))
+                used.Add(mp);
         foreach (var mats in mdfs)
             foreach (var m in mats)
                 foreach (var t in m.Textures)
@@ -1034,7 +1056,7 @@ public static class RecolorExporter
                         // files of this export still point at it, so it's copied in, or it would vanish once Fluffy replaces
                         // or removes that export and the part would show white in game
                         if (relocated.ContainsKey(t.Path)) continue;
-                        var kloc = Sf6Paths.ResolveTexture(vfs, t.Path);
+                        var kloc = Sf6Paths.ResolveTexture(vfs, t.Path) ?? MovedBakedTexture(vfs, ch, t.Path);
                         if (kloc is null || vfs.ReadFile(kloc.Path) is not { Length: > 0x20 } kb) continue;   // reported as missing later
                         kb[0x1C] = (byte)(kb[0x1C] & ~1);
                         string kname = Path.GetFileNameWithoutExtension(t.Path.Replace('\\', '/'));
@@ -1103,6 +1125,23 @@ public static class RecolorExporter
             n++;
         }
         return n;
+    }
+
+    /// <summary>
+    /// A texture of an earlier export that isn't where a material says: older slot exports moved their files to the target
+    /// slot (".../esf016/001/mvrecolor/x/..." became ".../esf016/004/mvrecolor/x/...") but left a material outside that slot
+    /// pointing at the old place. The same file under another slot's folder is the one meant.
+    /// </summary>
+    private static FileLocation? MovedBakedTexture(GameFileSystem vfs, int ch, string texturePath)
+    {
+        var m = System.Text.RegularExpressions.Regex.Match(texturePath.Replace('\\', '/'), $@"^(.*?/esf{ch:000}/)(\d{{3}})(/mvrecolor/.*)$", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+        if (!m.Success) return null;
+        for (int c = 0; c <= CostumeScanner.MaxCostume; c++)
+        {
+            if (c == int.Parse(m.Groups[2].Value)) continue;
+            if (Sf6Paths.ResolveTexture(vfs, $"{m.Groups[1].Value}{c:000}{m.Groups[3].Value}") is { } loc) return loc;
+        }
+        return null;
     }
 
     private static string? Tex(MdfMaterial m, string type) => m.Textures.FirstOrDefault(t => t.Type.Equals(type, StringComparison.OrdinalIgnoreCase))?.Path is { Length: > 0 } p ? p : null;
