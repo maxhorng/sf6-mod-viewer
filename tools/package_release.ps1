@@ -66,10 +66,13 @@ lists every motion: play one in a loop, or hold one frame as a fixed pose.
 Mod Editor (standalone button above Desktop Pet, or Edit tab):
 - Import a mod .zip or folder without installing it (with part filters for
   Body/Clothes, Hair, Head, and Color presets), or edit a vanilla costume.
-- Edit colors, metal, gloss, skin shine and sweat, and opacity (see-through or 0% hidden).
+- Edit colors, metal, gloss, skin shine and sweat, and opacity (see-through or 0% hidden),
+  for a whole material or for each of its color regions.
+- Erase mode (Edit tab): rub out unwanted parts of the clothes with the mouse.
 - Outfit Fusion (Fusion tab): combine body and clothing meshes from different
-  mods or costumes, with seam-safe inflate, XYZ offset, one-click Auto Anti-Clipping,
+  mods, costumes or fighters, with seam-safe inflate, XYZ offset, one-click Auto Anti-Clipping,
   color preset baking, and chain / Havok cloth physics preservation.
+  "Add pieces" adds only a mod's new pieces (a beard, pubic hair...) to the current costume.
 - Export for Fluffy Mod Manager ("Complete mod" or "Recolor only", folder or .pak).
   "Color N only" changes only one color number's preset.
 
@@ -102,9 +105,12 @@ source code: https://github.com/maxhorng/sf6-mod-viewer
 模組編輯器（左下獨立「模組編輯器」按鈕，或「編輯」分頁）：
 - 不用安裝就能匯入模組 .zip 或資料夾（支援身體／衣服、頭髮、頭部、配色預設分件篩選），
   也可以直接編輯原版服裝。
-- 調整顏色、金屬感、光澤、肌膚油光和汗水，以及不透明度（半透明，0% 隱形）。
-- 服裝融合（「服裝融合」分頁）：將不同模組或服裝的身體與衣服合併，
+- 調整顏色、金屬感、光澤、肌膚油光和汗水，以及不透明度（半透明，0% 隱形），
+  可以整個材質一起改，也可以分顏色區域個別改。
+- 擦除模式（「編輯」分頁）：用滑鼠像橡皮擦一樣擦掉不要的衣服部分。
+- 服裝融合（「服裝融合」分頁）：將不同模組、服裝或角色的身體與衣服合併，
   支援無縫膨脹、XYZ 位移、一鍵防破圖、自動烘焙配色與保留 chain／Havok 布料物理。
+  「加入部件」只把模組新增的部件（鬍子、陰毛……）加到目前的服裝。
 - 匯出成 Fluffy Mod Manager 模組（「完整模組」或「只有調色」，支援資料夾與 .pak）。
   「只改顏色 N」只會修改該顏色編號的預設檔。
 

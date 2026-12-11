@@ -59,7 +59,20 @@ public sealed class MaterialEdit
     public bool ChangesColor => Amount > 0.001f || Metallic is not null;
 
     [System.Text.Json.Serialization.JsonIgnore]
-    public bool ChangesOpacity => Opacity < 0.999f;
+    public bool ChangesOpacity => Opacity < 0.999f || Regions?.Values.Any(r => r.Opacity < 0.999f) == true;
+
+    /// <summary>
+    /// Smaller parts of the material: the color regions of its color masks (slot 0-3 = CustomizeColor_Mask R G B A,
+    /// 4-7 = CustomizeColor_Mask2), each with its own opacity, metal and gloss on top of the material's
+    /// </summary>
+    public Dictionary<int, RegionLook>? Regions { get; set; }
+
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool HasRegions => Regions?.Values.Any(r => !r.IsDefault) == true;
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool HasRegionMetal => Regions?.Values.Any(r => r.Metallic is not null) == true;
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool HasRegionGloss => Regions?.Values.Any(r => r.Gloss is not null) == true;
 
     // Not saved: R, G, B are. (Saved, the Vector3 came out as {} and loading it back set the color to black.)
     [System.Text.Json.Serialization.JsonIgnore]
@@ -75,7 +88,28 @@ public sealed class MaterialEdit
         }
     }
 
-    public MaterialEdit Clone() => (MaterialEdit)MemberwiseClone();
+    public MaterialEdit Clone()
+    {
+        var c = (MaterialEdit)MemberwiseClone();
+        c.Regions = Regions?.ToDictionary(kv => kv.Key, kv => kv.Value.Clone());
+        return c;
+    }
+}
+
+/// <summary>One color region of a material (see <see cref="MaterialEdit.Regions"/>)</summary>
+public sealed class RegionLook
+{
+    /// <summary>0 = invisible, 1 = as the material is</summary>
+    public float Opacity { get; set; } = 1;
+    /// <summary>Metal look 0..1; null keeps the material's</summary>
+    public float? Metallic { get; set; }
+    /// <summary>Gloss 0..1; null keeps the material's</summary>
+    public float? Gloss { get; set; }
+
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool IsDefault => Opacity >= 0.999f && Metallic is null && Gloss is null;
+
+    public RegionLook Clone() => (RegionLook)MemberwiseClone();
 }
 
 /// <summary>Material edits for every costume: "esf009_001" → ("00 Head|esf_Hair00" → edit). Saved as color_edits.json.</summary>

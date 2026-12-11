@@ -64,7 +64,7 @@ public sealed class CpuModel
 public static class ModelLoader
 {
     public static readonly string[] AlbedoTypes = ["BaseDielectricMap", "BaseAnisoShiftMap", "BaseMetalMap", "BaseAlphaMap", "BaseColorMap"];
-    private static readonly string[] NormalTypes = ["NormalRoughnessCavityMap", "NormalRoughnessMap", "NormalRoughnessTranslucentMap"];
+    public static readonly string[] NormalTypes = ["NormalRoughnessCavityMap", "NormalRoughnessMap", "NormalRoughnessTranslucentMap"];
     private static readonly string[] AtosTypes = ["AlphaTranslucentOcclusionSSSMap", "AlphaTranslucentOcclusionCavityMap"];
 
     /// <summary>"esf004_001_02.mesh.230110883" → 2</summary>

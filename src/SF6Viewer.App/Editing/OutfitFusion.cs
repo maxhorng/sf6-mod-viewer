@@ -55,6 +55,9 @@ public sealed class FusionEntry
     public bool Included { get; set; }
     /// <summary>Marks this included material as part of the body surface that cloth Auto Anti-Clipping pushes away from.</summary>
     public bool IsBodyCollider { get; set; }
+    /// <summary>Source B only: a piece the current costume doesn't have (a material missing there, or with far more
+    /// triangles than there, like a beard or pubic hair a mod puts in an empty slot of the same costume).</summary>
+    public bool IsNewPiece { get; init; }
     public PieceDeformSettings Deform { get; } = new();
     public int LastPushedVertices { get; set; }
 }
@@ -215,8 +218,12 @@ public static class OutfitFusion
                 IsBodyCollider = m.IsSkin,
             });
         }
+        var aTris = sourceA.Materials.GroupBy(m => m.Name, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.Max(m => m.TriangleCount), StringComparer.OrdinalIgnoreCase);
         foreach (var m in sourceB.Materials)
         {
+            bool isNew = m.TriangleCount >= 16
+                && (!aTris.TryGetValue(m.Name, out int at) || Math.Abs(m.TriangleCount - at) > Math.Max(16, at / 5));
             bool autoInclude = sourceB.PartNumber == 2 ? true : (!m.IsSkin && !m.IsHair);
             entries.Add(new FusionEntry
             {
@@ -228,6 +235,7 @@ public static class OutfitFusion
                 IsHair = m.IsHair,
                 Included = autoInclude,
                 IsBodyCollider = false,
+                IsNewPiece = isNew,
             });
         }
         AssignOutputNames(entries);
@@ -239,6 +247,17 @@ public static class OutfitFusion
         foreach (var e in entries)
         {
             e.Included = e.IsSecondary ? (partNumber == 2 || (!e.IsSkin && !e.IsHair)) : e.IsSkin;
+            e.IsBodyCollider = !e.IsSecondary && e.IsSkin;
+        }
+        AssignOutputNames(entries);
+    }
+
+    /// <summary>Keep the whole current costume and add only Source B's new pieces (a beard, pubic hair...).</summary>
+    public static void ApplyPresetAddPieces(List<FusionEntry> entries)
+    {
+        foreach (var e in entries)
+        {
+            e.Included = e.IsSecondary ? e.IsNewPiece : true;
             e.IsBodyCollider = !e.IsSecondary && e.IsSkin;
         }
         AssignOutputNames(entries);
@@ -285,9 +304,13 @@ public static class OutfitFusion
         FusionSourcePart sourceB,
         List<FusionEntry> entries,
         int sourceBColor = 1,
-        FusionPhysicsMode physicsMode = FusionPhysicsMode.AutoFollowClothes)
+        FusionPhysicsMode physicsMode = FusionPhysicsMode.AutoFollowClothes,
+        IReadOnlyDictionary<string, BoneFit>? boneFits = null,
+        bool followBodyWeights = true)
     {
         var warnings = new List<string>();
+        bool crossCharacter = sourceB.Character != character;
+
         var memoryFiles = new Dictionary<string, byte[]>(StringComparer.OrdinalIgnoreCase);
         var included = entries.Where(e => e.Included).ToList();
         if (included.Count == 0)
@@ -301,8 +324,9 @@ public static class OutfitFusion
         foreach (var entry in included)
         {
             var srcPart = entry.IsSecondary ? sourceB : sourceA;
-            if (srcPart.IsOfficialMesh) officialCostumes.Add(srcPart.Costume);
+            if (srcPart.IsOfficialMesh && srcPart.Character == character) officialCostumes.Add(srcPart.Costume);
         }
+        bool officialFromOtherFighter = crossCharacter && sourceB.IsOfficialMesh && included.Any(e => e.IsSecondary);
         int? requiredExportSlot = null;
         string? slotLockError = null;
         if (officialCostumes.Count == 1)
@@ -319,14 +343,16 @@ public static class OutfitFusion
             else
                 slotLockError = $"Cannot export meshes combined from two different official DLC costumes (Costume {dlcSlots[0]} and Costume {dlcSlots[1]}).";
         }
+        if (officialFromOtherFighter)
+            slotLockError ??= "Clothes from another fighter's official game costume can be previewed but not exported. Cross-fighter export is only available for third-party mods.";
         int effectiveExportSlot = requiredExportSlot ?? costume;
 
         // Load Source A & Source B color presets so cross-costume / renamed Source B clothes keep their full colors
-        bool crossCostumePreview = sourceB.Costume != costume;
-        bool crossCostumeExport = sourceB.Costume != effectiveExportSlot;
+        bool crossCostumePreview = crossCharacter || sourceB.Costume != costume;
+        bool crossCostumeExport = crossCharacter || sourceB.Costume != effectiveExportSlot;
         var aPreset = TryReadPreset(baseVfs, character, costume, 1);
-        var bPreset = TryReadPreset(sourceBVfs, character, sourceB.Costume, sourceBColor);
-        var bBasePreset = sourceBColor == 1 ? TryReadPreset(sourceBVfs, character, sourceB.Costume, 0) : null;
+        var bPreset = TryReadPreset(sourceBVfs, sourceB.Character, sourceB.Costume, sourceBColor);
+        var bBasePreset = sourceBColor == 1 ? TryReadPreset(sourceBVfs, sourceB.Character, sourceB.Costume, 0) : null;
 
         // Only reserve Source A's preset material names against Source B when Source B will NOT be exported
         // onto Source B's own costume slot (otherwise keep Source B's native names so in-game Color 1..10 work).
@@ -334,6 +360,43 @@ public static class OutfitFusion
             ? aPreset.MaterialsFor(sourceA.PartNumber).ToHashSet(StringComparer.OrdinalIgnoreCase)
             : null;
         AssignOutputNames(entries, reservedA);
+
+        // Physics (.chain.52 & .havokcloth.1.x64): ribbons, sleeves, tassels, and skirts from Source B need Source B's
+        // physics & skeleton order so Havok cloth sleeves/skirts and chains work properly in-game.
+        bool useBPhysics = physicsMode switch
+        {
+            FusionPhysicsMode.UseSourceB => true,
+            FusionPhysicsMode.KeepSourceA => false,
+            _ => included.Count(e => e.IsSecondary && !e.IsBodyCollider) > included.Count(e => !e.IsSecondary && !e.IsBodyCollider),
+        };
+
+        // One skeleton leads the merged mesh (the slot's official costume, or the physics owner); the other source's
+        // pieces are moved onto its bind pose first, so they don't shift in game when the two costumes were bound in
+        // different poses (e.g. Juri C3's wide-legged pajamas vs C1). Another fighter's skeleton never leads: this
+        // fighter's animations drive the bones by name and bind pose.
+        bool baseIsB = !crossCharacter && (requiredExportSlot == sourceB.Costume || useBPhysics);
+        static FusionSourcePart WithMesh(FusionSourcePart p, MeshData m) => new()
+        {
+            Character = p.Character, Costume = p.Costume, PartNumber = p.PartNumber, MeshPath = p.MeshPath, MdfPath = p.MdfPath,
+            Mesh = m, RawMaterials = p.RawMaterials, IsOfficialMesh = p.IsOfficialMesh, Materials = p.Materials,
+        };
+        if (crossCharacter)
+            // Clothes from another fighter: also fitted to this fighter's body width and skin weights
+            sourceB = WithMesh(sourceB, FusionRetarget.Retarget(sourceB.Mesh, sourceA.Mesh, boneFits,
+                sourceB.Materials.Where(m => m.IsSkin).SelectMany(m => m.SubMeshIndices).ToList(),
+                sourceA.Materials.Where(m => m.IsSkin).SelectMany(m => m.SubMeshIndices).ToList(), followBodyWeights,
+                ChainBoneNames(sourceBVfs, sourceB)).Mesh);
+        else if (baseIsB)
+            sourceA = WithMesh(sourceA, FusionRetarget.Retarget(sourceA.Mesh, sourceB.Mesh, followBodyWeights: false).Mesh);
+        else
+            sourceB = WithMesh(sourceB, FusionRetarget.Retarget(sourceB.Mesh, sourceA.Mesh, followBodyWeights: false).Mesh);
+        // Same fighter: clothes lying on the skin still take the (modded) body's skin weights, so a body mod's extra
+        // shape (buttock / chest helper bones) bends the clothes with it instead of poking through
+        if (!crossCharacter && followBodyWeights)
+            sourceB = WithMesh(sourceB, FusionRetarget.Retarget(sourceB.Mesh, sourceA.Mesh, null, null,
+                sourceA.Materials.Where(m => m.IsSkin).SelectMany(m => m.SubMeshIndices).ToList(), true,
+                ChainBoneNames(sourceBVfs, sourceB)).Mesh);
+        var skelBase = baseIsB ? sourceB.Mesh : sourceA.Mesh;
 
         var infoA = sourceA.Materials.ToDictionary(m => m.MaterialIndex);
         var infoB = sourceB.Materials.ToDictionary(m => m.MaterialIndex);
@@ -471,16 +534,9 @@ public static class OutfitFusion
             return new(false, memoryFiles, requiredExportSlot, slotLockError, totalPushed, false, warnings);
         }
 
-        // Physics (.chain.52 & .havokcloth.1.x64): ribbons, sleeves, tassels, and skirts from Source B need Source B's
-        // physics & skeleton order so Havok cloth sleeves/skirts and chains work properly in-game.
-        bool useBPhysics = physicsMode switch
-        {
-            FusionPhysicsMode.UseSourceB => true,
-            FusionPhysicsMode.KeepSourceA => false,
-            _ => included.Count(e => e.IsSecondary && !e.IsBodyCollider) > included.Count(e => !e.IsSecondary && !e.IsBodyCollider),
-        };
 
-        var skelBase = (requiredExportSlot == sourceB.Costume || useBPhysics) ? sourceB.Mesh : sourceA.Mesh;
+
+
         var mergedMesh = MeshWriter.Merge(mergePieces, baseSkeletonSource: skelBase);
         memoryFiles[sourceA.MeshPath] = MeshWriter.Write(mergedMesh);
         memoryFiles[sourceA.MdfPath] = Mdf2Writer.Write(mergedMdfMats);
@@ -492,7 +548,9 @@ public static class OutfitFusion
             memoryFiles[targetChainPath] = bChainBytes;
             usedSecondaryPhysics = true;
         }
-        if (useBPhysics && FindHavokClothBytes(sourceBVfs, sourceB.Character, sourceB.Costume, sourceB.PartNumber) is { } bHavokBytes)
+        if (useBPhysics && crossCharacter && FindHavokClothBytes(sourceBVfs, sourceB.Character, sourceB.Costume, sourceB.PartNumber) is not null)
+            warnings.Add("Source B's Havok cloth was made for another fighter's body and isn't copied; those cloth bones follow the body instead.");
+        else if (useBPhysics && FindHavokClothBytes(sourceBVfs, sourceB.Character, sourceB.Costume, sourceB.PartNumber) is { } bHavokBytes)
         {
             string targetHavokPath = $"natives/stm/product/model/esf/esf{character:000}/{costume:000}/esf{character:000}_{costume:000}_{sourceA.PartNumber:00}.havokcloth.1.x64";
             memoryFiles[targetHavokPath] = bHavokBytes;
@@ -607,6 +665,27 @@ public static class OutfitFusion
             Consider(cand);
 
         return bestBytes;
+    }
+
+    /// <summary>Every bone a part's chain physics moves (each group's terminate bone and its node-count parents).</summary>
+    public static HashSet<string> ChainBoneNames(GameFileSystem vfs, FusionSourcePart part)
+    {
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (FindChainBytes(vfs, part.MeshPath, part.Mesh) is not { } bytes) return names;
+        ChainFile chain;
+        try { chain = ChainFile.Read(bytes); } catch { return names; }
+        var byName = new Dictionary<string, int>(StringComparer.Ordinal);
+        for (int i = 0; i < part.Mesh.Bones.Count; i++) byName.TryAdd(part.Mesh.Bones[i].Name, i);
+        foreach (var g in chain.Groups)
+        {
+            if (!byName.TryGetValue(g.TerminateNodeName, out int b)) continue;
+            for (int k = 0; k < g.Nodes.Count && b >= 0 && b < part.Mesh.Bones.Count; k++)
+            {
+                names.Add(part.Mesh.Bones[b].Name);
+                b = part.Mesh.Bones[b].Parent;
+            }
+        }
+        return names;
     }
 
     private static byte[]? FindHavokClothBytes(GameFileSystem vfs, int ch, int co, int part)

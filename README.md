@@ -19,7 +19,7 @@ A standalone 3D viewer for Street Fighter 6 costumes and mods. It reads the game
   - Side-scrolling mode: A/D walk across the screen, W jumps, S crouches. Clicks give crouching or jumping attacks to match.
   - Drag to move it, right-drag to turn it, wheel to resize it.
 - **Edit tab:** try new colors on any material (black, gold, metal, gloss...), preview only. Colors are remembered per costume and the desktop pet uses them too.
-- **Mod editor** (standalone launcher button in the main viewer, opens in a separate window): import a mod .zip or folder without installing it (with part filters for Body/Clothes, Hair, Head, and Color presets), recolor it (new color, tint or hue shift), set the skin's shine and sweat (body and face, not hair), make parts see-through or hide them (opacity), **fuse outfits** (combine body and clothing meshes from different mods/costumes with seam-safe inflate, XYZ offset, Auto Anti-Clipping, color preset baking, and chain/Havok cloth physics preservation), and export a mod for Fluffy Mod Manager.
+- **Mod editor** (standalone launcher button in the main viewer, opens in a separate window): import a mod .zip or folder without installing it (with part filters for Body/Clothes, Hair, Head, and Color presets), recolor it (new color, tint or hue shift), set the skin's shine and sweat (body and face, not hair), make parts see-through or hide them (opacity), per material or per color region (opacity, metal and gloss), **erase** unwanted parts of the clothes with a mouse brush, **fuse outfits** (combine body and clothing meshes from different mods, costumes or even fighters with seam-safe inflate, XYZ offset, per-bone fit, Auto Anti-Clipping, color preset baking, and chain/Havok cloth physics preservation; "add pieces" takes only a mod's new pieces such as a beard), and export a mod for Fluffy Mod Manager.
 - **Per color number**: the Recolor tab's "Color N only" section changes the colors the game gives each part for one color number (its color preset); the other color numbers keep theirs. Exported into that color's preset file. Texture recolors still show in every color.
 - **Strict mode:** like the game, show no model when a file is broken or missing, and list why. Useful to find which mod breaks a character.
 - **F5 reload:** after you install or edit a mod, only the changed files are re-read.
@@ -121,7 +121,7 @@ This is an unofficial fan-made tool. It is not affiliated with, endorsed by or s
   - 橫向移動模式：A／D 在螢幕上左右走，W 跳、S 蹲。蹲下或跳起時點擊，會出蹲下攻擊或跳躍攻擊。
   - 可以拖曳移動、右鍵拖曳旋轉、滾輪調大小。
 - **編輯分頁：** 替任何材質試新顏色（黑、金、金屬感、光澤…），只是預覽，不會改動遊戲或模組。顏色依服裝記住，桌寵也會套用。
-- **模組編輯器**（主視窗左下獨立啟動按鈕，另開視窗）：不用安裝就能匯入模組 .zip 或資料夾（支援身體／衣服、頭髮、頭部、配色預設分件篩選），換色、調整肌膚油光與汗水、設定半透明／隱形，並支援**服裝融合**（將不同服裝或模組的身體與衣服合併，提供無縫膨脹、XYZ 位移、一鍵防破圖、自動烘焙配色與保留 chain／Havok 布料物理），再匯出成 Fluffy Mod Manager 模組。
+- **模組編輯器**（主視窗左下獨立啟動按鈕，另開視窗）：不用安裝就能匯入模組 .zip 或資料夾（支援身體／衣服、頭髮、頭部、配色預設分件篩選），換色、調整肌膚油光與汗水、設定半透明／隱形（可整個材質或分顏色區域調整透明度、金屬度與光澤），用滑鼠**擦除**不要的衣服部分，並支援**服裝融合**（將不同服裝、模組甚至不同角色的身體與衣服合併，提供無縫膨脹、XYZ 位移、逐骨頭微調、一鍵防破圖、自動烘焙配色與保留 chain／Havok 布料物理；「加入部件」只取模組新增的部件，例如鬍子），再匯出成 Fluffy Mod Manager 模組。
 - **嚴格模式：** 像遊戲一樣，檔案壞掉或缺檔時不顯示模型，並列出原因，方便找出是哪個模組讓角色壞掉。
 - **F5 重新載入：** 裝好或改了模組，按一下就更新。
 - **介面語言：** 繁體中文和英文。

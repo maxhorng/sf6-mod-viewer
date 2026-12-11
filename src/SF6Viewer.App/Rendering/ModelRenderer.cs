@@ -10,6 +10,11 @@ public sealed class GpuPart
 {
     public required string Label { get; init; }
     public required FileLocation Location { get; init; }
+    public string MeshPath = "";
+    /// <summary>The part's LOD0 geometry on the CPU (Erase mode picks triangles on it).</summary>
+    public MeshData Mesh = null!;
+    /// <summary>Triangles removed in Erase mode (LOD0 triangle numbers): drawn as zero-area triangles.</summary>
+    public HashSet<int> Erased = [];
     public bool Visible = true;
     public uint Vao, Vbo, Ebo;
     public int Triangles;
@@ -36,7 +41,8 @@ public sealed unsafe class ModelRenderer : IDisposable
     private readonly int _uVp, _uLightDir, _uAmbient, _uCamPos, _uAlphaTest, _uAlphaRef, _uUseNormalMap, _uMode, _uHasAlbedo;
     private readonly int _uTint, _uHasTint, _uWholeTint, _uSoftAlpha, _uSkinned, _uSurface, _uMetal, _uSpecular, _uRoughScale, _uSkin, _uRoughMul, _uEye, _uSkinBump, _uBaseColor, _uSpecMul, _uCmaskUv1, _uTintLayers;
     private readonly int _uShadows, _uHdr, _uShadowPass, _uLightVP;
-    private readonly int _uEditMode, _uEditColor, _uEditAmount, _uEditBright, _uHighlight, _uOpacity;
+    private readonly int _uEditMode, _uEditColor, _uEditAmount, _uEditBright, _uHighlight, _uOpacity, _uRegions, _uRegion, _uHighlightSlot;
+    private readonly float[] _regionScratch = new float[32];
     private uint _shadowFbo, _shadowTex;
     private int _shadowSize;
     private float[] _paletteScratch = [];
@@ -52,6 +58,8 @@ public sealed unsafe class ModelRenderer : IDisposable
     public Dictionary<string, MaterialEdit>? Edits { get; set; }
     /// <summary>Material drawn highlighted ("part label|material"), e.g. while its row in the Recolor tab is hovered</summary>
     public string? Highlight { get; set; }
+    /// <summary>With <see cref="Highlight"/>: only this color region of the material (-1 = the whole material)</summary>
+    public int HighlightSlot { get; set; } = -1;
     /// <summary>Strict mode found problems: nothing is drawn, as the game would show nothing</summary>
     public bool Suppressed { get; set; }
 
@@ -124,6 +132,9 @@ public sealed unsafe class ModelRenderer : IDisposable
             uniform float uEditAmount, uEditBright;
             uniform bool uHighlight;
             uniform float uOpacity;       // Recolor tab: see-through (1 = as the material is); the game dithers it like alpha test
+            uniform bool uRegions;        // Edit tab: color regions with their own look
+            uniform vec4 uRegion[8];      // per color mask channel: x opacity, y metal (-1 keeps), z gloss (-1 keeps)
+            uniform int uHighlightSlot;   // -1, or the color region to highlight
             out vec4 o;
 
             // Key-light shadow with a soft 5x5 filter
@@ -196,6 +207,12 @@ public sealed unsafe class ModelRenderer : IDisposable
 
             void main() {
                 // Alpha test via alpha-to-coverage: fwidth sharpens the edge, so hair strands stay thin and don't vanish at a distance
+                float rw[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);   // how much each color region covers here
+                if (uRegions || uHighlightSlot >= 0) {
+                    vec2 ruv = uCmaskUv1 ? vUv1 : vUv;
+                    vec4 r1 = texture(uCmask, ruv), r2 = texture(uCmask2, ruv);
+                    for (int i = 0; i < 4; i++) { rw[i] = r1[i]; rw[i + 4] = r2[i]; }
+                }
                 float alpha = 1.0;
                 if (uAlphaTest) {
                     float a = texture(uAtos, vUv).r;
@@ -208,7 +225,8 @@ public sealed unsafe class ModelRenderer : IDisposable
                     if (uSurface == 2) alpha = min(a, 1.0) * 0.45;      // glass: mostly clear
                 }
                 alpha *= uOpacity;
-                if ((uAlphaTest || uOpacity < 1.0) && (alpha <= 0.01 || (uShadowPass && alpha < 0.5))) discard;
+                if (uRegions) for (int i = 0; i < 8; i++) alpha *= mix(1.0, uRegion[i].x, rw[i]);
+                if ((uAlphaTest || uOpacity < 1.0 || uRegions) && (alpha <= 0.01 || (uShadowPass && alpha < 0.5))) discard;
                 if (uShadowPass) { o = vec4(1.0); return; }
 
                 vec3 V = normalize(uCamPos - vPos);
@@ -231,6 +249,14 @@ public sealed unsafe class ModelRenderer : IDisposable
 
                 vec3 albedo = applyEdit(applyTint(texture(uAlbedo, vUv).rgb) * uBaseColor);     // sRGB textures arrive linear
                 if (uHighlight) albedo = mix(albedo, vec3(0.0, 0.55, 1.0), 0.65);
+                if (uHighlightSlot >= 0) albedo = mix(albedo, vec3(0.0, 0.55, 1.0), 0.65 * rw[uHighlightSlot]);
+                float metal = uMetal;
+                float regionRough = 1.0;
+                if (uRegions)
+                    for (int i = 0; i < 8; i++) {
+                        if (uRegion[i].y >= 0.0) metal = mix(metal, uRegion[i].y, rw[i]);
+                        if (uRegion[i].z >= 0.0) regionRough = mix(regionRough, 1.0 - 0.92 * uRegion[i].z, rw[i]);
+                    }
                 vec3 col;
                 if (uMode == 1) col = albedo;
                 else if (uMode == 2) col = pow(N * 0.5 + 0.5, vec3(2.2));
@@ -239,9 +265,9 @@ public sealed unsafe class ModelRenderer : IDisposable
                     // Lighting: key light + cool fill + back rim light, GGX specular on each, plus an environment
                     // reflection with the split-sum BRDF approximation. Roughness comes from the NRRC map, so mods with
                     // "oil skin" (low roughness) get tight, bright highlights like in game.
-                    rough = clamp(rough * uRoughMul * uRoughScale, 0.03, 1.0);
+                    rough = clamp(rough * uRoughMul * uRoughScale * regionRough, 0.03, 1.0);
                     float nv = max(dot(N, V), 1e-3);
-                    vec3 F0 = mix(vec3(0.04), albedo, uMetal);
+                    vec3 F0 = mix(vec3(0.04), albedo, metal);
                     if (uSkin) F0 = vec3(0.028);                       // skin IOR ~1.4
                     vec3 diffuse = vec3(0.0), spec = vec3(0.0);
                     vec3 L0 = uLightDir;
@@ -287,7 +313,7 @@ public sealed unsafe class ModelRenderer : IDisposable
                     vec3 envSpec = env * (F0 * AB.x + AB.y);
                     vec3 ambientDiffuse = mix(vec3(0.16, 0.15, 0.15), vec3(0.42, 0.44, 0.5), N.y * 0.5 + 0.5) * uAmbient * 2.0;
                     float ao = mix(1.0, cavity, uSkin ? 0.5 * uSkinBump : 0.6);
-                    col = albedo * (1.0 - uMetal) * (diffuse * (1.0 - uAmbient * 0.4) + ambientDiffuse) * ao
+                    col = albedo * (1.0 - metal) * (diffuse * (1.0 - uAmbient * 0.4) + ambientDiffuse) * ao
                         + (spec + envSpec) * uSpecular * uSpecMul * ao;
                     if (uSurface == 2) alpha = clamp(alpha + (F0.g * AB.x + AB.y) * 1.5 + max(spec.g, 0.0), 0.0, 1.0);   // glass edges and highlights stay visible
                     if (!uHdr) col = col / (1.0 + col * 0.35) * 1.12;   // soft shoulder instead of hard clipping (HDR path tone-maps later)
@@ -331,6 +357,9 @@ public sealed unsafe class ModelRenderer : IDisposable
         _uEditBright = gl.GetUniformLocation(_prog, "uEditBright");
         _uHighlight = gl.GetUniformLocation(_prog, "uHighlight");
         _uOpacity = gl.GetUniformLocation(_prog, "uOpacity");
+        _uRegions = gl.GetUniformLocation(_prog, "uRegions");
+        _uRegion = gl.GetUniformLocation(_prog, "uRegion");
+        _uHighlightSlot = gl.GetUniformLocation(_prog, "uHighlightSlot");
         gl.UseProgram(_prog);
         gl.Uniform1(gl.GetUniformLocation(_prog, "uAlbedo"), 0);
         gl.Uniform1(gl.GetUniformLocation(_prog, "uNormal"), 1);
@@ -528,6 +557,8 @@ public sealed unsafe class ModelRenderer : IDisposable
         {
             Label = part.Label,
             Location = part.Location,
+            MeshPath = part.MeshPath,
+            Mesh = m,
             Visible = visible,
             Triangles = m.Indices.Length / 3,
             Palette = palette,
@@ -682,7 +713,23 @@ public sealed unsafe class ModelRenderer : IDisposable
                     _gl.Uniform1(_uEditAmount, Math.Clamp(edit.Amount, 0, 1));
                     _gl.Uniform1(_uEditBright, edit.Brightness);
                 }
-                _gl.Uniform1(_uHighlight, Highlight == editKey ? 1 : 0);
+                bool slotHighlight = Highlight == editKey && HighlightSlot is >= 0 and < 8;
+                _gl.Uniform1(_uHighlight, Highlight == editKey && !slotHighlight ? 1 : 0);
+                _gl.Uniform1(_uHighlightSlot, slotHighlight ? HighlightSlot : -1);
+                bool regions = edit is not null && edit.HasRegions && !wireframe;
+                _gl.Uniform1(_uRegions, regions ? 1 : 0);
+                if (regions)
+                {
+                    for (int s = 0; s < 8; s++)
+                    {
+                        var rl = edit!.Regions!.GetValueOrDefault(s);
+                        _regionScratch[s * 4] = rl is null ? 1 : Math.Clamp(rl.Opacity, 0, 1);
+                        _regionScratch[s * 4 + 1] = rl?.Metallic is float rm ? 0.55f * Math.Clamp(rm, 0, 1) : -1;   // the material's metal preview scale
+                        _regionScratch[s * 4 + 2] = rl?.Gloss is float rg ? Math.Clamp(rg, 0, 1) : -1;
+                        _regionScratch[s * 4 + 3] = 0;
+                    }
+                    fixed (float* rp = _regionScratch) _gl.Uniform4(_uRegion, 8, rp);
+                }
                 // Edited metal: at most about half. The preview lighting has no detailed environment to reflect, so full
                 // metal loses its diffuse color and reads as black instead of gold
                 _gl.Uniform1(_uMetal, edit?.Metallic is float em ? 0.55f * Math.Clamp(em, 0, 1) : mat.Metallic);
@@ -699,7 +746,7 @@ public sealed unsafe class ModelRenderer : IDisposable
                 _gl.Uniform1(_uAlphaTest, alphaTest ? 1 : 0);
                 _gl.Uniform1(_uOpacity, wireframe ? 1 : opacity);
                 if (shadowPass && mat.Surface == SurfaceKind.Glass) continue;   // clear glass casts no shadow
-                if ((alphaTest || opacity < 1 && !wireframe) && !shadowPass) _gl.Enable(EnableCap.SampleAlphaToCoverage); else _gl.Disable(EnableCap.SampleAlphaToCoverage);
+                if ((alphaTest || (opacity < 1 || regions) && !wireframe) && !shadowPass) _gl.Enable(EnableCap.SampleAlphaToCoverage); else _gl.Disable(EnableCap.SampleAlphaToCoverage);
                 _gl.Uniform1(_uAlphaRef, mat.AlphaRef);
                 _gl.Uniform1(_uSoftAlpha, mat.SoftAlpha ? 1 : 0);
                 _gl.DrawElements(PrimitiveType.Triangles, (uint)count, DrawElementsType.UnsignedInt, (void*)(start * 4L));
@@ -712,7 +759,37 @@ public sealed unsafe class ModelRenderer : IDisposable
         _gl.ActiveTexture(TextureUnit.Texture0);
     }
 
+    /// <summary>Uploads the part's triangles again with its <see cref="GpuPart.Erased"/> ones collapsed to a point.</summary>
+    public void UploadErased(GpuPart part)
+    {
+        var src = part.Mesh.Indices;
+        var idx = part.Erased.Count == 0 ? src : (uint[])src.Clone();
+        foreach (int t in part.Erased)
+            if (t * 3 + 2 < idx.Length) { idx[t * 3 + 1] = idx[t * 3]; idx[t * 3 + 2] = idx[t * 3]; }
+        // the element buffer belongs to the part's vertex array, so it's bound through it
+        _gl.BindVertexArray(part.Vao);
+        _gl.BindBuffer(BufferTargetARB.ElementArrayBuffer, part.Ebo);
+        fixed (uint* p = idx) _gl.BufferSubData(BufferTargetARB.ElementArrayBuffer, 0, (nuint)(idx.Length * 4), p);
+        _gl.BindVertexArray(0);
+    }
+
+
+    /// <summary>The part's skin matrices for the current pose (CPU copy of what the shader gets), or null when unskinned.</summary>
+    public Matrix4x4[]? SkinMatrices(GpuPart part)
+    {
+        if (part.PaletteTex == 0 || Skeleton.IsEmpty || part.Palette.Length == 0) return null;
+        var world = Skeleton.World;
+        var r = new Matrix4x4[part.Palette.Length];
+        for (int j = 0; j < r.Length; j++)
+        {
+            var (bone, inv) = part.Palette[j];
+            r[j] = bone < world.Length ? inv * world[bone] : Matrix4x4.Identity;
+        }
+        return r;
+    }
+
     /// <summary>Skin matrices for the current skeleton pose: inverseBind * world, one per weighted bone.</summary>
+
     private bool UploadPalette(GpuPart part)
     {
         if (part.PaletteTex == 0 || Skeleton.IsEmpty) return false;

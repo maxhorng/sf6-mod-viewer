@@ -13,7 +13,8 @@ public sealed record ExportRequest(
     GameFileSystem Vfs, int Character, int Costume, string? PresetPath, IReadOnlyDictionary<string, MaterialEdit> Edits,
     string OutputFolder, string ModName, string Author, string Description, byte[]? ScreenshotPng, bool IncludeModFiles, ExportFormat Format = ExportFormat.Auto,
     int? TargetCostume = null, IReadOnlyDictionary<int, Dictionary<string, Vector3>>? PresetColors = null,
-    bool HasFusion = false, int? FusionRequiredSlot = null, string? FusionSlotLockError = null, int FusionPartNumber = 1);
+    bool HasFusion = false, int? FusionRequiredSlot = null, string? FusionSlotLockError = null, int FusionPartNumber = 1,
+    bool HasMeshEdits = false);   // erase mode: Vfs holds meshes with erased triangles (memory files)
 
 /// <summary>Folder = loose files for Fluffy; Pak = one .pak (Fluffy installs it as the newest patch pak, so it wins over
 /// pak-installed mods); Auto = a pak when the costume comes from a pak mod, otherwise a folder</summary>
@@ -39,7 +40,8 @@ public static class RecolorExporter
 
     private sealed record Edited(CpuPart Part, int MatIndex, CpuMaterial Mat, MdfMaterial Mdf, MaterialEdit Edit, string Albedo, string? Cmask1, string? Cmask2);
     /// <summary>A material made see-through or hidden: its alpha map (ATOS, alpha in red) is scaled (or created if it used a null placeholder) and alpha test / dither enabled</summary>
-    private sealed record SeeThrough(CpuPart Part, int MatIndex, CpuMaterial Mat, MdfMaterial Mdf, float Opacity, string? AtosType, string? Atos);
+    private sealed record SeeThrough(CpuPart Part, int MatIndex, CpuMaterial Mat, MdfMaterial Mdf, float Opacity, string? AtosType, string? Atos,
+        MaterialEdit Edit, string? Cmask1, string? Cmask2);
     private static readonly string[] AtosTypes = ["AlphaTranslucentOcclusionSSSMap", "AlphaTranslucentOcclusionCavityMap"];
     private static readonly string[] FallbackAlphaProps = ["EyeTear_Alpha", "Transparent", "Glass_Alpha", "AlphaValue"];
     /// <summary>mdf2 material flags: BaseTwoSideEnable (bit 0), BaseAlphaTestEnable (bit 1), ShadowCastDisable (bit 2)</summary>
@@ -64,7 +66,7 @@ public static class RecolorExporter
             var vfs = r.Vfs;
             if (r.HasFusion && !string.IsNullOrEmpty(r.FusionSlotLockError))
             {
-                Log(r.FusionSlotLockError);
+                Log(Loc(r.FusionSlotLockError));
                 return new(false, null, null, log);
             }
             if (r.HasFusion && r.FusionRequiredSlot is int reqSlot)
@@ -151,13 +153,17 @@ public static class RecolorExporter
                     {
                         var atosBind = m.Textures.FirstOrDefault(t => AtosTypes.Any(ty => t.Type.Equals(ty, StringComparison.OrdinalIgnoreCase)) && !string.IsNullOrEmpty(t.Path));
                         if (atosBind is not null)
-                            seeThrough.Add(new SeeThrough(part, i, mat, m, Math.Clamp(e.Opacity, 0, 1), atosBind.Type, atosBind.Path));
+                            seeThrough.Add(new SeeThrough(part, i, mat, m, Math.Clamp(e.Opacity, 0, 1), atosBind.Type, atosBind.Path, e, Tex(m, "CustomizeColor_Mask"), Tex(m, "CustomizeColor_Mask2")));
                         else if (FallbackAlphaProps.Any(p => m.Properties.ContainsKey(p)))
-                            seeThrough.Add(new SeeThrough(part, i, mat, m, Math.Clamp(e.Opacity, 0, 1), null, null));
+                        {
+                            seeThrough.Add(new SeeThrough(part, i, mat, m, Math.Clamp(e.Opacity, 0, 1), null, null, e, null, null));
+                            if (e.Regions?.Values.Any(rl => rl.Opacity < 0.999f) == true)
+                                Log(string.Format(Loc("{0}: the opacity of its smaller parts needs an alpha map, which this material doesn't have"), mat.Name));
+                        }
                         else
                             Log(string.Format(Loc("{0}: can't be made see-through (the material has no alpha map)"), mat.Name));
                     }
-                    if (!e.ChangesColor && e.Gloss is null) continue;   // only the opacity
+                    if (!e.ChangesColor && e.Gloss is null && !e.HasRegionMetal && !e.HasRegionGloss) continue;   // only the opacity
                     var albedo = m?.FindTexture(ModelLoader.AlbedoTypes);
                     if (m is null || albedo is null || albedo.StartsWith("systems/", StringComparison.OrdinalIgnoreCase))
                     { Log(string.Format(Loc("{0}: skipped, no color texture"), mat.Name)); continue; }
@@ -170,7 +176,7 @@ public static class RecolorExporter
             // Skin shine / sweat: the Roughness and Sweat_Rate of every skin material (body and face shaders; not hair)
             var skin = r.Edits.TryGetValue(MaterialEditStore.SkinKey, out var se) && se.Enabled ? se : null;
             List<CpuPart> skinParts = skin is null ? [] : model.Parts.Where(p => mdfs.ContainsKey(p) && p.Materials.Any(m => m.Skin)).ToList();
-            if (edited.Count == 0 && skinParts.Count == 0 && seeThrough.Count == 0 && r.TargetCostume is null && !r.HasFusion && (r.PresetColors is null || r.PresetColors.Count == 0)) { Log(Loc("Nothing to export: no recolored material (Recolor tab).")); return new(false, null, null, log); }
+            if (edited.Count == 0 && skinParts.Count == 0 && seeThrough.Count == 0 && r.TargetCostume is null && !r.HasFusion && !r.HasMeshEdits && (r.PresetColors is null || r.PresetColors.Count == 0)) { Log(Loc("Nothing to export: no recolored material (Recolor tab).")); return new(false, null, null, log); }
 
             var replace = new Dictionary<string, string>(relocated, StringComparer.OrdinalIgnoreCase);
             string NewPath(string old)
@@ -203,8 +209,19 @@ public static class RecolorExporter
                 for (int i = 0; i < part.Materials.Count; i++)
                     if (mm.FirstOrDefault(x => x.Name == part.Materials[i].Name) is { } m) users.Add((part, i, m));
 
+            // Color masks for the color regions (read once, then used from many threads)
+            var regionMasks = new Dictionary<string, (byte[] px, int w, int h)?>(StringComparer.OrdinalIgnoreCase);
+            foreach (var path in edited.Where(e => e.Edit.HasRegions).SelectMany(e => new[] { e.Cmask1, e.Cmask2 })
+                         .Concat(seeThrough.Where(x => x.Edit.HasRegions).SelectMany(x => new[] { x.Cmask1, x.Cmask2 })))
+            {
+                if (path is null || path.StartsWith("systems/", StringComparison.OrdinalIgnoreCase) || regionMasks.ContainsKey(path)) continue;
+                var (t, _) = ReadTex(vfs, path);
+                regionMasks[path] = t is null ? null : (TexDecoder.DecodeRgba32(t), t.Width, t.Height);
+            }
+            (byte[] px, int w, int h)? RegionMask(string? path) => path is not null && regionMasks.TryGetValue(path, out var c) ? c : null;
+
             // 1. Albedo textures
-            foreach (var group in edited.Where(e => e.Edit.ChangesColor).GroupBy(e => e.Albedo, StringComparer.OrdinalIgnoreCase))
+            foreach (var group in edited.Where(e => e.Edit.ChangesColor || e.Edit.HasRegionMetal).GroupBy(e => e.Albedo, StringComparer.OrdinalIgnoreCase))
             {
                 Log(string.Format(Loc("Painting {0}..."), Path.GetFileName(group.Key)));
                 var (tex, raw) = ReadTex(vfs, group.Key);
@@ -240,6 +257,8 @@ public static class RecolorExporter
                 // Read every mask now: the loop below runs on many threads and must not fill the cache itself
                 foreach (var e in editedHere) { Mask(e.Cmask1); Mask(e.Cmask2); }
                 var lut = SrgbToLinearTable();
+                // The material's own metal (its Metallic times the color map's "dielectric" alpha), for regions that change it
+                var origMetal = editedHere.Select(e => e.Mdf.Properties.TryGetValue("Metallic", out var mp) && mp.Length > 0 ? mp[0] : 0f).ToArray();
                 Parallel.For(0, h, y =>
                 {
                     for (int x = 0; x < w; x++)
@@ -250,10 +269,20 @@ public static class RecolorExporter
                         var a = new Vector3(lut[rgba[i * 4]], lut[rgba[i * 4 + 1]], lut[rgba[i * 4 + 2]]);
                         float u = (x + 0.5f) / w, v = (y + 0.5f) / h;
                         if (e.Mat.CmaskUv1 && uv1 is not null) { u = uv1[i * 2]; v = uv1[i * 2 + 1]; }
-                        a = Shade(a, e.Mat, e.Edit, Sample(Mask(e.Cmask1), u, v), Sample(Mask(e.Cmask2), u, v));
-                        rgba[i * 4] = ToSrgb(a.X); rgba[i * 4 + 1] = ToSrgb(a.Y); rgba[i * 4 + 2] = ToSrgb(a.Z);
+                        var k1 = Sample(Mask(e.Cmask1), u, v); var k2 = Sample(Mask(e.Cmask2), u, v);
+                        if (e.Edit.ChangesColor)
+                        {
+                            a = Shade(a, e.Mat, e.Edit, k1, k2);
+                            rgba[i * 4] = ToSrgb(a.X); rgba[i * 4 + 1] = ToSrgb(a.Y); rgba[i * 4 + 2] = ToSrgb(a.Z);
+                        }
                         // The color map's alpha is "dielectric": white = not metal, dark = metal (zips, buckles)
-                        if (e.Edit.Metallic is float mt) rgba[i * 4 + 3] = (byte)Math.Clamp(MathF.Round(255 * (1 - Math.Clamp(mt, 0, 1))), 0, 255);
+                        if (e.Edit.Metallic is not null || e.Edit.HasRegionMetal)
+                        {
+                            float metal = e.Edit.Metallic is float mt ? Math.Clamp(mt, 0, 1) : (1 - rgba[i * 4 + 3] / 255f) * origMetal[o];
+                            foreach (var (s, rl) in e.Edit.Regions ?? [])
+                                if (rl.Metallic is float rm) metal += (Math.Clamp(rm, 0, 1) - metal) * RegionWeight(k1, k2, s);
+                            rgba[i * 4 + 3] = (byte)Math.Clamp(MathF.Round(255 * (1 - metal)), 0, 255);
+                        }
                     }
                 });
 
@@ -262,6 +291,47 @@ public static class RecolorExporter
                 int nEdited = editedHere.Count;
                 var changed = Array.ConvertAll(owner, o => o >= 0 && o < nEdited);
                 WriteTex(np, TexWriter.WriteBc7Changed(raw!, tex, rgba, w, h, changed) ?? TexWriter.WriteBc7(raw!, rgba, w, h, srgb: true));
+                replace[group.Key] = np;
+            }
+
+            // 1b. Roughness maps (NRRC red) under the color regions with their own gloss, same formula as the material's
+            foreach (var group in edited.Where(e => e.Edit.HasRegionGloss)
+                         .Select(e => (e, nrrc: e.Mdf.FindTexture(ModelLoader.NormalTypes)))
+                         .Where(x => x.nrrc is not null && !x.nrrc.StartsWith("systems/", StringComparison.OrdinalIgnoreCase))
+                         .GroupBy(x => x.nrrc!, StringComparer.OrdinalIgnoreCase))
+            {
+                var (tex, raw) = ReadTex(vfs, group.Key);
+                if (tex is null) { Log(string.Format(Loc("Texture not found: {0}"), group.Key)); continue; }
+                Log(string.Format(Loc("Changing the gloss in {0}..."), Path.GetFileName(group.Key)));
+                int w = tex.Width, h = tex.Height;
+                var px = TexDecoder.DecodeRgba32(tex);
+                var here = group.Select(x => x.e).ToList();
+                var owner = new int[w * h];
+                Array.Fill(owner, -1);
+                float[]? uv1 = here.Any(e => e.Mat.CmaskUv1) ? new float[w * h * 2] : null;
+                for (int k = 0; k < here.Count; k++)
+                    Rasterize(here[k].Part.Mesh, here[k].MatIndex, w, h, useUv1: false, owner, k, here[k].Mat.CmaskUv1 ? uv1 : null);
+                Dilate(owner, uv1, w, h, 2);
+                var masks = here.Select(e => (RegionMask(e.Cmask1), RegionMask(e.Cmask2))).ToArray();
+                Parallel.For(0, h, y =>
+                {
+                    for (int x = 0; x < w; x++)
+                    {
+                        int i = y * w + x, o = owner[i];
+                        if (o < 0) continue;
+                        var e = here[o];
+                        float u = (x + 0.5f) / w, v = (y + 0.5f) / h;
+                        if (e.Mat.CmaskUv1 && uv1 is not null) { u = uv1[i * 2]; v = uv1[i * 2 + 1]; }
+                        var k1 = Sample(masks[o].Item1, u, v); var k2 = Sample(masks[o].Item2, u, v);
+                        float f = 1;
+                        foreach (var (s, rl) in e.Edit.Regions!)
+                            if (rl.Gloss is float g) f *= 1 + (1 - 0.92f * Math.Clamp(g, 0, 1) - 1) * RegionWeight(k1, k2, s);
+                        px[i * 4] = (byte)Math.Clamp(MathF.Round(px[i * 4] * f), 0, 255);
+                    }
+                });
+                var np = NewPath(group.Key);
+                var changedTx = Array.ConvertAll(owner, o => o >= 0);
+                WriteTex(np, TexWriter.WriteBc7Changed(raw!, tex, px, w, h, changedTx) ?? TexWriter.WriteBc7(raw!, px, w, h, srgb: tex.Format.IsSrgb()));
                 replace[group.Key] = np;
             }
 
@@ -301,8 +371,12 @@ public static class RecolorExporter
                 if (!perMatReplace.TryGetValue(part, out var map)) perMatReplace[part] = map = [];
                 map[(matName, texType)] = newPath;
             }
-            void LogSeeThrough(SeeThrough x) =>
+            void LogSeeThrough(SeeThrough x)
+            {
                 Log(string.Format(Loc(x.Opacity <= 0.001f ? "{0}: hidden" : "{0}: see-through, {1:0}% opacity"), x.Mdf.Name, x.Opacity * 100));
+                if (x.Atos is not null && x.Edit.Regions?.Count(kv => kv.Value.Opacity < 0.999f) is int nr and > 0)
+                    Log(string.Format(Loc("{0}: {1} smaller parts with their own opacity"), x.Mdf.Name, nr));
+            }
 
             byte[]? fallbackTexTemplate = null;
             byte[]? FindTexTemplate()
@@ -320,6 +394,34 @@ public static class RecolorExporter
                 return null;
             }
 
+            // Opacity of the color regions: a factor per texel of a material's alpha map (null when no region changes it)
+            float[]? RegionAlpha(SeeThrough x, int w, int h)
+            {
+                if (x.Edit.Regions is not { } regs || !regs.Values.Any(rl => rl.Opacity < 0.999f)) return null;
+                var m1 = RegionMask(x.Cmask1); var m2 = RegionMask(x.Cmask2);
+                var own = new int[w * h];
+                Array.Fill(own, -1);
+                float[]? ruv1 = x.Mat.CmaskUv1 ? new float[w * h * 2] : null;
+                Rasterize(x.Part.Mesh, x.MatIndex, w, h, useUv1: false, own, 0, ruv1);
+                Dilate(own, ruv1, w, h, 4);
+                var f = new float[w * h];
+                Parallel.For(0, h, y =>
+                {
+                    for (int xx = 0; xx < w; xx++)
+                    {
+                        int i = y * w + xx;
+                        f[i] = 1;
+                        if (own[i] != 0) continue;
+                        float u = (xx + 0.5f) / w, v = (y + 0.5f) / h;
+                        if (ruv1 is not null) { u = ruv1[i * 2]; v = ruv1[i * 2 + 1]; }
+                        var k1 = Sample(m1, u, v); var k2 = Sample(m2, u, v);
+                        foreach (var (s, rl) in regs)
+                            if (rl.Opacity < 0.999f) f[i] *= 1 + (Math.Clamp(rl.Opacity, 0, 1) - 1) * RegionWeight(k1, k2, s);
+                    }
+                });
+                return f;
+            }
+
             // 2b-i. Placeholder / systems ATOS (NullATOS.tex, NullGray.tex, etc.): generate a dedicated 16x16 BC7 ATOS
             foreach (var x in seeThrough.Where(x => x.Atos is not null && x.Atos.StartsWith("systems/", StringComparison.OrdinalIgnoreCase)))
             {
@@ -333,11 +435,15 @@ public static class RecolorExporter
                     if (ppx.Length >= 4) { baseR = ppx[0]; baseG = ppx[1]; baseB = ppx[2]; baseA = ppx[3]; }
                 }
                 byte outR = (byte)Math.Clamp(MathF.Round((x.Mdf.AlphaTest ? baseR : 255f) * x.Opacity), 0, 255);
-                const int sw = 16, sh = 16;
+                // Smaller parts with their own opacity need a real map (the size of the color mask) instead of one value
+                var cm = RegionMask(x.Cmask1) ?? RegionMask(x.Cmask2);
+                int sw = 16, sh = 16;
+                if (x.Edit.Regions?.Values.Any(rl => rl.Opacity < 0.999f) == true) (sw, sh) = cm is { } cmv ? (Math.Min(cmv.w, 2048), Math.Min(cmv.h, 2048)) : (512, 512);
+                var rf = RegionAlpha(x, sw, sh);
                 var rgba = new byte[sw * sh * 4];
                 for (int i = 0; i < sw * sh; i++)
                 {
-                    rgba[i * 4] = outR;
+                    rgba[i * 4] = rf is null ? outR : (byte)Math.Clamp(MathF.Round(outR * rf[i]), 0, 255);
                     rgba[i * 4 + 1] = baseG;
                     rgba[i * 4 + 2] = baseB;
                     rgba[i * 4 + 3] = baseA;
@@ -407,12 +513,13 @@ public static class RecolorExporter
                     Dilate(owner, null, w, h, 2);
                     var px = (byte[])origPx.Clone();
                     var changed = new bool[w * h];
+                    var sharedRf = shared.Select(x => RegionAlpha(x, w, h)).ToArray();
                     for (int i = 0; i < owner.Length; i++)
                     {
                         int o = owner[i];
                         if (o < 0 || o >= shared.Count) continue;
                         float a = shared[o].Mdf.AlphaTest ? px[i * 4] : 255;
-                        px[i * 4] = (byte)Math.Clamp(MathF.Round(a * shared[o].Opacity), 0, 255);
+                        px[i * 4] = (byte)Math.Clamp(MathF.Round(a * shared[o].Opacity * (sharedRf[o]?[i] ?? 1)), 0, 255);
                         changed[i] = true;
                     }
                     var np = NewPath(group.Key);
@@ -425,6 +532,7 @@ public static class RecolorExporter
                 {
                     var px = (byte[])origPx.Clone();
                     var changed = new bool[w * h];
+                    var isoRf = RegionAlpha(x, w, h);
                     if (myTexels > 0)
                     {
                         Dilate(myMask, null, w, h, 4);
@@ -432,7 +540,7 @@ public static class RecolorExporter
                         {
                             if (myMask[i] != 0) continue;
                             float a = x.Mdf.AlphaTest ? px[i * 4] : 255;
-                            px[i * 4] = (byte)Math.Clamp(MathF.Round(a * x.Opacity), 0, 255);
+                            px[i * 4] = (byte)Math.Clamp(MathF.Round(a * x.Opacity * (isoRf?[i] ?? 1)), 0, 255);
                             changed[i] = true;
                         }
                     }
@@ -557,10 +665,10 @@ public static class RecolorExporter
                 }
                 // Metal and gloss: the material's Metallic (scales the metal mask painted above) and Roughness (scales
                 // the roughness map, as oil-skin mods use it). Same gloss formula as the preview.
-                foreach (var e in edited.Where(e => e.Part == part && (e.Edit.Metallic is not null || e.Edit.Gloss is not null)))
+                foreach (var e in edited.Where(e => e.Part == part && (e.Edit.Metallic is not null || e.Edit.Gloss is not null || e.Edit.HasRegionMetal)))
                 {
                     var props = new Dictionary<string, float>();
-                    if (e.Edit.Metallic is not null) props["Metallic"] = 1;
+                    if (e.Edit.Metallic is not null || e.Edit.HasRegionMetal) props["Metallic"] = 1;   // the painted alpha holds the metal now
                     if (e.Edit.Gloss is float g)
                     {
                         float orig = e.Mdf.Properties.TryGetValue("Roughness", out var ro) && ro.Length > 0 ? ro[0] : 1;
@@ -1212,6 +1320,12 @@ public static class RecolorExporter
         static float F(float n, float h, float s, float v) { float k = (n + h * 6f) % 6f; return v - v * s * Math.Clamp(MathF.Min(k, 4 - k), 0, 1); }
         return new Vector3(F(5, h, s, v), F(3, h, s, v), F(1, h, s, v));
     }
+
+    /// <summary>How much color region <paramref name="slot"/> covers a texel: its channel in color mask 1 (0-3) or 2 (4-7)</summary>
+    private static float RegionWeight(Vector4 m1, Vector4 m2, int slot) => slot switch
+    {
+        0 => m1.X, 1 => m1.Y, 2 => m1.Z, 3 => m1.W, 4 => m2.X, 5 => m2.Y, 6 => m2.Z, 7 => m2.W, _ => 0,
+    };
 
     private static Vector4 Sample((byte[] px, int w, int h)? tex, float u, float v)
     {

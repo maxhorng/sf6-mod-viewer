@@ -245,7 +245,7 @@ public sealed partial class ViewerApp : IDisposable
                 case "hard": Environment.FailFast("guard test");  break;
                 case "throw": throw new InvalidOperationException("guard test");
             }
-            try { if (Environment.GetEnvironmentVariable("SF6_GUARD_TEST") == "apply") throw new InvalidDataException("guard test"); _model.Apply(m, _settings.MaxTextureSize); }
+            try { if (Environment.GetEnvironmentVariable("SF6_GUARD_TEST") == "apply") throw new InvalidDataException("guard test"); _model.Apply(m, _settings.MaxTextureSize); ApplyStoredErase(); }
             catch (Exception ex)
             {
                 // A broken mod file got past the loader: show nothing rather than crash
@@ -342,9 +342,11 @@ public sealed partial class ViewerApp : IDisposable
         TakeExportScreenshot();
         // Strict mode: no model when files have problems that commonly make the game show none
         _model.Suppressed = _settings.StrictMode && !PetMode && _errors.Count > 0 && _loading is null;
-        if (Pet is not null) Pet.Update(dt, _model.Skeleton);
+        // Erase mode holds the pose still, so the brush hits what's under it
+        if (_eraseMode && Pet is null) { }
+        else if (Pet is not null) Pet.Update(dt, _model.Skeleton);
         else _anim.Update(dt, _model.Skeleton);
-        if (_settings.Physics && !_physicsBroken)
+        if (_settings.Physics && !_physicsBroken && !(_eraseMode && Pet is null))
         {
             try { _model.Skeleton.Simulate(dt, _settings.PhysicsAmount, _settings.PhysicsGravityScale); }
             catch (Exception ex)
@@ -360,6 +362,7 @@ public sealed partial class ViewerApp : IDisposable
         float aspect = fbHeight > 0 ? fbWidth / (float)fbHeight : 1f;
         var proj = Camera.Projection(aspect);
         var vp = Camera.View * proj;
+        _lastViewProj = vp;
         float ly = _settings.LightYaw, lp = _settings.LightPitch;
         if (PetMode && _settings.PetLightRelYaw is float rel) ly = Camera.Yaw + rel;   // the light keeps the angle it had to the viewer's camera
         var lightDir = Vector3.Normalize(new Vector3(MathF.Cos(lp) * MathF.Sin(ly), MathF.Sin(lp), MathF.Cos(lp) * MathF.Cos(ly)));
@@ -448,6 +451,8 @@ public sealed partial class ViewerApp : IDisposable
                 { Scroll("t", DrawTools); ImGui.EndTabItem(); }
             }
             if (!recolorOpen && !fusionOpen) _model.Highlight = null;
+            if (!recolorOpen) _model.HighlightSlot = -1;
+            if (!recolorOpen) _eraseMode = false;
             _pendingTab = null;
             ImGui.EndTabBar();
         }
@@ -462,6 +467,7 @@ public sealed partial class ViewerApp : IDisposable
         ImGui.End();
 
         DrawViewportOverlay(panelW);
+        UpdateErase();
         if (!EditorMode) Updater.DrawPrompt(_settings);
         DrawCrashNotice();
     }
@@ -659,7 +665,9 @@ public sealed partial class ViewerApp : IDisposable
         }
 
         // Mouse hints, bottom of the view
-        string hint = Loc.T("Left drag: orbit    Right drag: pan    Wheel: zoom    F5: reload");
+        string hint = _eraseMode
+            ? Loc.T("Left drag: erase    Shift: put back    Alt + left drag: orbit    Right drag: pan    Ctrl+Z: undo")
+            : Loc.T("Left drag: orbit    Right drag: pan    Wheel: zoom    F5: reload");
         var hs = ImGui.CalcTextSize(hint);
         var p = new Vector2(panelW + (freeW - hs.X) / 2, io.DisplaySize.Y - hs.Y - 16);
         dl.AddRectFilled(p - new Vector2(14, 7), p + hs + new Vector2(14, 7), ImGui.GetColorU32(new Vector4(0, 0, 0, 0.4f)), 8);
@@ -904,6 +912,7 @@ public sealed partial class ViewerApp : IDisposable
             Theme.HelpTip(Loc.T("Copies the saved edits from the vanilla/legacy slot into this mod so you can keep editing them here."));
         }
         // (Mod Editor launcher is now a standalone card at the bottom of the main viewer panel)
+        DrawEraseSection();
 
         // Swatches: pick one, then click parts (or "Paint all clothes")
         ImGui.SeparatorText(Loc.T("Brush"));
@@ -979,19 +988,117 @@ public sealed partial class ViewerApp : IDisposable
                 if (mat.AlbedoBaked || mat.AtosBaked)
                     Theme.HelpTip(Loc.T("This material comes from a mod exported by this program. New edits are applied on top of its exported colors and opacity, and exporting again writes them into a new mod."));
 
-                if (_selectedMat == key && e is not null) DrawEditDetails(e);
+                if (_selectedMat == key && e is not null) { DrawEditDetails(e); DrawRegions(key, mat, edits); }
                 else if (_selectedMat == key)
                 {
                     // Not recolored: only the opacity, which keeps the colors as they are (strength 0)
                     ImGui.Indent(28);
                     if (DrawOpacity(1f) is float op) { edits[key] = new MaterialEdit { Amount = 0, Opacity = op }; _edits.MarkChanged(); }
                     ImGui.Unindent(28);
+                    DrawRegions(key, mat, edits);
                     ImGui.Spacing();
                 }
                 ImGui.PopID();
             }
         }
         _model.Highlight = hover ?? _slotHover;
+        _model.HighlightSlot = -1;
+        if (_regionHover is { } rh) { _model.Highlight = rh.key; _model.HighlightSlot = rh.slot; }
+        _regionHover = null;
+    }
+
+    private (string key, int slot)? _regionHover;
+
+    /// <summary>The color regions a material's color masks mark (the slots the color preset paints), 0-7</summary>
+    private static List<int> MaterialRegions(CpuMaterial mat)
+    {
+        var list = new List<int>();
+        if (mat.Tint is not { } t || mat.WholeTint) return list;
+        for (int i = 0; i < 8 && i < t.Length; i++)
+            if (t[i].W > 0 && (i < 4 ? mat.CmaskKey : mat.Cmask2Key) is not null) list.Add(i);
+        return list;
+    }
+
+    /// <summary>
+    /// Smaller parts of a material: each color region (the parts the color slots paint) with its own opacity, metal and
+    /// gloss. Hovering one highlights it on the model.
+    /// </summary>
+    private void DrawRegions(string key, CpuMaterial mat, Dictionary<string, MaterialEdit> edits)
+    {
+        var regions = MaterialRegions(mat);
+        if (regions.Count < 2) return;   // one region is the whole material: the sliders above do it
+        ImGui.Indent(28);
+        edits.TryGetValue(key, out var e);
+        int changedCount = e?.Regions?.Count(kv => !kv.Value.IsDefault) ?? 0;
+        ImGui.SetNextItemOpen(changedCount > 0, ImGuiCond.Once);
+        bool open = ImGui.TreeNodeEx(Loc.F("Smaller parts (color regions): {0}", regions.Count) + (changedCount > 0 ? $"  ({changedCount})" : "") + "##regions", ImGuiTreeNodeFlags.SpanAvailWidth);
+        Theme.HelpTip(Loc.T("The parts of this material that the color slots paint (the same regions as in the color list). Each can get its own opacity, metal and gloss. Hover one to see it in blue."));
+        if (!open) { ImGui.Unindent(28); return; }
+        foreach (int s in regions)
+        {
+            ImGui.PushID(s);
+            var t = mat.Tint![s];
+            static float Gamma(float v) => MathF.Pow(Math.Clamp(v, 0, 1), 1 / 2.2f);
+            var sw = new Vector4(Gamma(t.X), Gamma(t.Y), Gamma(t.Z), 1);
+            ImGui.ColorButton("##rsw", sw, ImGuiColorEditFlags.NoTooltip | ImGuiColorEditFlags.NoPicker, new Vector2(18, 18));
+            bool hovered = ImGui.IsItemHovered();
+            ImGui.SameLine();
+            var rl = e?.Regions?.GetValueOrDefault(s);
+            string label = Loc.F("Region {0}", s + 1) + (rl is { IsDefault: false } ? " *" : "");
+            bool nodeOpen = ImGui.TreeNodeEx(label + "##rn", ImGuiTreeNodeFlags.SpanAvailWidth);
+            hovered |= ImGui.IsItemHovered();
+            if (nodeOpen)
+            {
+                var look = rl?.Clone() ?? new RegionLook();
+                bool changed = false;
+                float pct = look.Opacity * 100;
+                ImGui.SetNextItemWidth(-1);
+                if (ImGui.SliderFloat("##rop", ref pct, 0, 100, Loc.T("Opacity") + " %.0f%%")) { look.Opacity = Math.Clamp(pct / 100, 0, 1); changed = true; }
+                hovered |= ImGui.IsItemHovered() || ImGui.IsItemActive();
+                float bw = (ImGui.GetContentRegionAvail().X - 8) / 3;
+                if (ImGui.Button(Loc.T("Invisible") + "##rop0", new Vector2(bw, 0))) { look.Opacity = 0; changed = true; }
+                ImGui.SameLine();
+                if (ImGui.Button("50%##rop50", new Vector2(bw, 0))) { look.Opacity = 0.5f; changed = true; }
+                ImGui.SameLine();
+                if (ImGui.Button("100%##rop100", new Vector2(-1, 0))) { look.Opacity = 1; changed = true; }
+                bool metal = look.Metallic is not null;
+                if (ImGui.Checkbox(Loc.T("Metal") + "##rmetal", ref metal)) { look.Metallic = metal ? 1f : null; changed = true; }
+                if (metal)
+                {
+                    ImGui.SameLine();
+                    float m = look.Metallic ?? 1;
+                    ImGui.SetNextItemWidth(-1);
+                    if (ImGui.SliderFloat("##rmetalv", ref m, 0, 1, "%.2f")) { look.Metallic = m; changed = true; }
+                    hovered |= ImGui.IsItemActive();
+                }
+                bool gloss = look.Gloss is not null;
+                if (ImGui.Checkbox(Loc.T("Gloss") + "##rgloss", ref gloss)) { look.Gloss = gloss ? 0.6f : null; changed = true; }
+                if (gloss)
+                {
+                    ImGui.SameLine();
+                    float g = look.Gloss ?? 0.6f;
+                    ImGui.SetNextItemWidth(-1);
+                    if (ImGui.SliderFloat("##rglossv", ref g, 0, 1, "%.2f")) { look.Gloss = g; changed = true; }
+                    hovered |= ImGui.IsItemActive();
+                }
+                if (rl is { IsDefault: false } && ImGui.SmallButton(Loc.T("Reset") + "##rreset")) { look = new RegionLook(); changed = true; }
+                if (changed)
+                {
+                    // An edit that changes only the regions keeps the colors as they are (strength 0)
+                    if (e is null) { edits[key] = e = new MaterialEdit { Amount = 0 }; }
+                    e.Enabled = true;
+                    e.Regions ??= [];
+                    if (look.IsDefault) e.Regions.Remove(s); else e.Regions[s] = look;
+                    if (e.Regions.Count == 0) e.Regions = null;
+                    _edits.MarkChanged();
+                }
+                ImGui.TreePop();
+            }
+            if (hovered) _regionHover = (key, s);
+            ImGui.PopID();
+        }
+        ImGui.TreePop();
+        ImGui.Unindent(28);
     }
 
     // Per color number: the color preset's slots (cmd_NNN.user.2), the colors the game lets each color number change

@@ -113,6 +113,13 @@ public sealed partial class ViewerApp
             ImGui.EndDisabled();
         }
 
+        if (_source == Source.Costume)
+        {
+            ImGui.BeginDisabled(Exporting || FusionBusy || _fusionBPick is not null);
+            DrawAddPiecesButtons("mod");
+            ImGui.EndDisabled();
+        }
+
         ImGui.SeparatorText(Loc.T("2. Outfit Fusion & Edit"));
         ImGui.PushTextWrapPos(0);
         ImGui.TextColored(Theme.TextDim, Loc.T("Combine body & clothes in the Outfit Fusion tab, or paint / adjust opacity in the Edit tab. Works on the game's own costumes too: no import needed."));
@@ -276,11 +283,21 @@ public sealed partial class ViewerApp
         int? targetSlot = HasActiveFusion && _fusionRequiredSlot is int reqSlot
             ? (reqSlot == _settings.LastCostume ? null : reqSlot)
             : (_exportSlot >= 0 ? _exportSlot : null);
+        // Erased triangles: the changed meshes go over the fused files as one memory view
+        var eraseLog = new List<string>();
+        var erased = ErasedMeshFiles(vfs, eraseLog);
+        if (erased.Count > 0 && _vfs is not null)
+        {
+            var files = new Dictionary<string, byte[]>(_fusionMemory ?? [], StringComparer.OrdinalIgnoreCase);
+            foreach (var (path, data) in erased) files[path] = data;
+            _eraseExportVfs?.Dispose();
+            vfs = _eraseExportVfs = _vfs.CreateMemoryView(files);
+        }
         var req = new ExportRequest(vfs, _settings.LastCharacter, _settings.LastCostume, preset, edits, _exportDir, _modName.Trim(),
-            _modAuthor.Trim(), _modDesc.Trim(), screenshot, _includeImported || HasActiveFusion, (ExportFormat)_exportFormat, targetSlot,
+            _modAuthor.Trim(), _modDesc.Trim(), screenshot, _includeImported || HasActiveFusion || erased.Count > 0, (ExportFormat)_exportFormat, targetSlot,
             _edits.AllPresetColors(_settings.LastCharacter, _settings.LastCostume, _activeModId),
-            HasFusion: HasActiveFusion, FusionRequiredSlot: _fusionRequiredSlot, FusionSlotLockError: _fusionSlotLockError, FusionPartNumber: _fusionPartNumber);
-        lock (_exportLog) _exportLog.Clear();
+            HasFusion: HasActiveFusion, FusionRequiredSlot: _fusionRequiredSlot, FusionSlotLockError: _fusionSlotLockError, FusionPartNumber: _fusionPartNumber, HasMeshEdits: erased.Count > 0);
+        lock (_exportLog) { _exportLog.Clear(); _exportLog.AddRange(eraseLog); }
         _lastExport = null;
         _edits.SaveIfChanged(force: true);
         _export = Task.Run(() => RecolorExporter.Run(req, s => { lock (_exportLog) _exportLog.Add(s); }));

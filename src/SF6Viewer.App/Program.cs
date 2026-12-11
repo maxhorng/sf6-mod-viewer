@@ -58,7 +58,7 @@ if (cli.Length > 0 && cli[0] == "--update-test")
     return;
 }
 bool snapshotMode = cli.Length >= 4 && cli[0] == "--snapshot";
-// --uishot <out.png> [auto|zh|en] [char|motion|look|tools]: the whole window with its UI, offscreen (UI checks)
+// --uishot <out.png> [auto|zh|en] [char|motion|look|recolor|tools] (SF6_UI_ERASE=1: the Edit tab in erase mode): the whole window with its UI, offscreen (UI checks)
 bool uiShot = cli.Length >= 2 && cli[0] == "--uishot";
 // --editor [character costume color]: the mod color editor window (import / recolor / export a mod)
 bool editorMode = cli.Length > 0 && cli[0] == "--editor";
@@ -160,35 +160,65 @@ if (cli.Length >= 5 && cli[0] == "--export")
     if (modId is not null && !store.HasEdits(ch, co, modId)) modId = null;
     var edits = store.For(SF6Viewer.App.Rendering.MaterialEditStore.CostumeKey(ch, co, modId));
     var sw = System.Diagnostics.Stopwatch.StartNew();
-    var res = SF6Viewer.App.Editing.RecolorExporter.Run(new(vfs, ch, co, col > 0 ? SF6Viewer.Formats.Rsz.CostumeColorPreset.PresetPath(ch, co, col) : null, edits,
+    // SF6_EXPORT_ERASED=<dir>: erased meshes (from SF6_ERASE_DUMP) go in as memory files, like erase mode's export
+    var erasedFiles = Environment.GetEnvironmentVariable("SF6_EXPORT_ERASED") is { } erasedDir
+        ? Directory.GetFiles(erasedDir, "*", SearchOption.AllDirectories).ToDictionary(f => Path.GetRelativePath(erasedDir, f).Replace(Path.DirectorySeparatorChar, '/'), File.ReadAllBytes, StringComparer.OrdinalIgnoreCase)
+        : [];
+    using var exportVfs = erasedFiles.Count > 0 ? vfs.CreateMemoryView(erasedFiles) : null;
+    var res = SF6Viewer.App.Editing.RecolorExporter.Run(new(exportVfs ?? vfs, ch, co, col > 0 ? SF6Viewer.Formats.Rsz.CostumeColorPreset.PresetPath(ch, co, col) : null, edits,
         cli[4], cli.Length > 5 ? cli[5] : "Test Recolor", "tester", "", null, Environment.GetEnvironmentVariable("SF6_EXPORT_ONLY_RECOLOR") is null,
         Environment.GetEnvironmentVariable("SF6_EXPORT_FORMAT") switch { "pak" => SF6Viewer.App.Editing.ExportFormat.Pak, "folder" => SF6Viewer.App.Editing.ExportFormat.Folder, _ => SF6Viewer.App.Editing.ExportFormat.Auto },
-        Environment.GetEnvironmentVariable("SF6_EXPORT_SLOT") is { } slot ? int.Parse(slot) : null, store.AllPresetColors(ch, co, modId)), s => Console.WriteLine($"[{sw.Elapsed.TotalSeconds:F1}s] {s}"));
+        Environment.GetEnvironmentVariable("SF6_EXPORT_SLOT") is { } slot ? int.Parse(slot) : null, store.AllPresetColors(ch, co, modId), HasMeshEdits: erasedFiles.Count > 0), s => Console.WriteLine($"[{sw.Elapsed.TotalSeconds:F1}s] {s}"));
     Console.WriteLine(res.Ok ? $"OK {res.ModFolder}" : "FAILED");
     return;
 }
 
-// --fusion-test <character> <costumeA> <costumeB> <outFolder>: end-to-end Outfit Fusion + anti-clip + transparency export & reload test
+// --fusion-test <character> <costumeA> <costumeB> <outFolder> [characterB]: end-to-end Outfit Fusion + anti-clip + transparency export & reload test
+// (characterB: clothes from another fighter; SF6_FUSION_DUMP=<dir> writes the fused files there for --snapshot with SF6_OVERLAY)
 if (cli.Length >= 5 && cli[0] == "--fusion-test")
 {
     var root = SF6Viewer.App.Ui.ViewerSettings.Load().GameRoot;
     using var vfs = SF6Viewer.Formats.Vfs.GameFileSystem.Open(root, SF6Viewer.Formats.Pak.PakKeys.TryLoad(Path.Combine(AppContext.BaseDirectory, "pak_keys.json")));
     if (Environment.GetEnvironmentVariable("SF6_OVERLAY") is { } ovl) vfs.SetOverlay(ovl.Split(';'));
     int ch = int.Parse(cli[1]), coA = int.Parse(cli[2]), coB = int.Parse(cli[3]);
-    using var vanVfs = vfs.CreateVanillaView();
-    var pA = SF6Viewer.App.Editing.OutfitFusion.LoadPart(vfs, ch, coA, 1, out var errA) ?? throw new Exception("LoadPart A failed: " + errA);
-    var pB = SF6Viewer.App.Editing.OutfitFusion.LoadPart(vanVfs, ch, coB, 1, out var errB) ?? throw new Exception("LoadPart B failed: " + errB);
+    // SF6_FUSION_BMOD=<mod folder> or "installed": Source B is that mod (or the installed game) instead of the vanilla game
+    using var vanVfs = Environment.GetEnvironmentVariable("SF6_FUSION_BMOD") is { } bmod
+        ? (bmod == "installed" ? vfs.CreateOverlayView(null, vanillaBase: false) : vfs.CreateOverlayView(bmod.Split(';'), vanillaBase: Environment.GetEnvironmentVariable("SF6_FUSION_ADDPIECES") is null)) : vfs.CreateVanillaView();
+    // SF6_FUSION_PART=n: another part (0 head, 2 hair); SF6_FUSION_ADDPIECES=1: the "add pieces" preset
+    int fusionPart = int.TryParse(Environment.GetEnvironmentVariable("SF6_FUSION_PART"), out var fp) ? fp : 1;
+    var pA = SF6Viewer.App.Editing.OutfitFusion.LoadPart(vfs, ch, coA, fusionPart, out var errA) ?? throw new Exception("LoadPart A failed: " + errA);
+    int chB = cli.Length >= 6 ? int.Parse(cli[5]) : ch;
+    var pB = SF6Viewer.App.Editing.OutfitFusion.LoadPart(vanVfs, chB, coB, fusionPart, out var errB) ?? throw new Exception("LoadPart B failed: " + errB);
     var entries = SF6Viewer.App.Editing.OutfitFusion.CreateDefaultEntries(pA, pB);
-    foreach (var e in entries.Where(x => x.Included && !x.IsBodyCollider))
+    if (Environment.GetEnvironmentVariable("SF6_FUSION_ADDPIECES") is not null) SF6Viewer.App.Editing.OutfitFusion.ApplyPresetAddPieces(entries);
+    foreach (var e in entries) Console.WriteLine($"  {(e.IsSecondary ? "B" : "A")} {(e.Included ? "+" : " ")} {e.SourceName} skin={e.IsSkin} hair={e.IsHair} tris={e.TriangleCount}{(e.IsNewPiece ? " NEW" : "")}");
+    if (chB != ch || Environment.GetEnvironmentVariable("SF6_FUSION_RT") is not null)
     {
-        e.Deform.AutoAntiClip = true;
-        e.Deform.InflateMm = 2.0f;
+        var rt = SF6Viewer.App.Editing.FusionRetarget.Retarget(pB.Mesh, pA.Mesh, null, pB.Materials.Where(m => m.IsSkin).SelectMany(m => m.SubMeshIndices).ToList(), pA.Materials.Where(m => m.IsSkin).SelectMany(m => m.SubMeshIndices).ToList(), Environment.GetEnvironmentVariable("SF6_FUSION_NOWEIGHTS") is null, SF6Viewer.App.Editing.OutfitFusion.ChainBoneNames(vanVfs, pB));
+        Console.WriteLine($"Retarget {chB}->{ch}: shared bones {rt.SharedBones}, source-only {rt.SourceOnlyBones}, body weights on {rt.BodyWeightVertices} vertices");
+        foreach (var (name, v) in rt.WeightedBones.Take(25))
+            Console.WriteLine($"  {name,-40} {v,6} {(pA.Mesh.Bones.Any(b => b.Name.Equals(name, StringComparison.OrdinalIgnoreCase)) ? "shared" : "B-only")}");
     }
+    if (Environment.GetEnvironmentVariable("SF6_FUSION_NOAC") is null)
+        foreach (var e in entries.Where(x => x.Included && !x.IsBodyCollider))
+        {
+            e.Deform.AutoAntiClip = true;
+            e.Deform.InflateMm = float.TryParse(Environment.GetEnvironmentVariable("SF6_FUSION_INFLATE"), out var inf) ? inf : 2.0f;
+            if (float.TryParse(Environment.GetEnvironmentVariable("SF6_FUSION_CLEAR"), out var clr)) e.Deform.ClearanceMm = clr;
+        }
     var sw = System.Diagnostics.Stopwatch.StartNew();
-    var fres = SF6Viewer.App.Editing.OutfitFusion.Build(vfs, vanVfs, ch, coA, pA, pB, entries);
+    var fres = SF6Viewer.App.Editing.OutfitFusion.Build(vfs, vanVfs, ch, coA, pA, pB, entries,
+        followBodyWeights: Environment.GetEnvironmentVariable("SF6_FUSION_NOWEIGHTS") is null);
     Console.WriteLine($"Fusion build: ok={fres.Ok} files={fres.MemoryFiles.Count} pushed={fres.TotalPushedVertices} reqSlot={fres.RequiredExportSlot} lockErr={fres.SlotLockError ?? "-"} ({sw.ElapsedMilliseconds}ms)");
     foreach (var w in fres.Warnings) Console.WriteLine("  warn: " + w);
     if (!fres.Ok) return;
+    if (Environment.GetEnvironmentVariable("SF6_FUSION_DUMP") is { } dump)
+        foreach (var (rel, bytes) in fres.MemoryFiles)
+        {
+            var dst = Path.Combine(dump, rel.Replace('/', Path.DirectorySeparatorChar));
+            Directory.CreateDirectory(Path.GetDirectoryName(dst)!);
+            File.WriteAllBytes(dst, bytes);
+        }
 
     using var fusedVfs = vfs.CreateMemoryView(fres.MemoryFiles);
     var fusedModel = SF6Viewer.App.Rendering.ModelLoader.Load(fusedVfs, SF6Viewer.Formats.Vfs.CostumeScanner.Resolve(fusedVfs, ch, coA),
@@ -199,7 +229,7 @@ if (cli.Length >= 5 && cli[0] == "--fusion-test")
     // Apply 45% opacity to the first fused Source B clothing material and run full export
     var edits = new Dictionary<string, SF6Viewer.App.Rendering.MaterialEdit>();
     var firstCloth = entries.FirstOrDefault(x => x.Included && x.IsSecondary && !x.IsBodyCollider);
-    if (firstCloth is not null)
+    if (firstCloth is not null && Environment.GetEnvironmentVariable("SF6_FUSION_NAME") is null)   // a named export is a real mod: no test edit
     {
         edits[SF6Viewer.App.Rendering.MaterialEditStore.MaterialKey("01 Body", firstCloth.OutputName)] = new()
         {
@@ -211,9 +241,9 @@ if (cli.Length >= 5 && cli[0] == "--fusion-test")
     }
     int verifySlot = fres.RequiredExportSlot ?? coA;
     var expRes = SF6Viewer.App.Editing.RecolorExporter.Run(new(fusedVfs, ch, coA, SF6Viewer.Formats.Rsz.CostumeColorPreset.PresetPath(ch, coA, 1),
-        edits, cli[4], "Fusion SelfTest", "tester", "", null, IncludeModFiles: true, Format: SF6Viewer.App.Editing.ExportFormat.Folder,
+        edits, cli[4], Environment.GetEnvironmentVariable("SF6_FUSION_NAME") ?? "Fusion SelfTest", Environment.GetEnvironmentVariable("SF6_FUSION_NAME") is null ? "tester" : "", "", null, IncludeModFiles: true, Format: SF6Viewer.App.Editing.ExportFormat.Folder,
         TargetCostume: fres.RequiredExportSlot is int rs && rs != coA ? rs : null,
-        HasFusion: true, FusionRequiredSlot: fres.RequiredExportSlot, FusionSlotLockError: fres.SlotLockError, FusionPartNumber: 1), s => Console.WriteLine($"  [exp] {s}"));
+        HasFusion: true, FusionRequiredSlot: fres.RequiredExportSlot, FusionSlotLockError: fres.SlotLockError, FusionPartNumber: fusionPart), s => Console.WriteLine($"  [exp] {s}"));
     Console.WriteLine(expRes.Ok ? $"EXPORT OK (slot {verifySlot}): {expRes.ModFolder}" : "EXPORT FAILED");
     if (expRes.Ok && expRes.ModFolder is not null)
     {
@@ -227,6 +257,50 @@ if (cli.Length >= 5 && cli[0] == "--fusion-test")
             foreach (var m in bodyPart.Materials)
                 Console.WriteLine($"  mat {m.Name,-30} surface={m.Surface} alphaTest={m.AlphaTest} twoSided={m.TwoSided} atos={m.AtosKey is not null}");
     }
+    return;
+}
+
+// --partinfo <character> <costume> <part>: a costume part's materials and triangle counts (SF6_OVERLAY=mod folders; tests)
+if (cli.Length >= 4 && cli[0] == "--partinfo")
+{
+    var root = SF6Viewer.App.Ui.ViewerSettings.Load().GameRoot;
+    using var vfs = SF6Viewer.Formats.Vfs.GameFileSystem.Open(root, SF6Viewer.Formats.Pak.PakKeys.TryLoad(Path.Combine(AppContext.BaseDirectory, "pak_keys.json")));
+    if (Environment.GetEnvironmentVariable("SF6_OVERLAY") is { } ovl) vfs.SetOverlay(ovl.Split(';'));
+    var part = SF6Viewer.App.Editing.OutfitFusion.LoadPart(vfs, int.Parse(cli[1]), int.Parse(cli[2]), int.Parse(cli[3]), out var err);
+    if (part is null) { Console.WriteLine("ERROR " + err); return; }
+    Console.WriteLine($"{part.MeshPath} official={part.IsOfficialMesh} bones={part.Mesh.Bones.Count}");
+    foreach (var m in part.Materials)
+    {
+        var tex = part.RawMaterials.ElementAtOrDefault(m.MaterialIndex) is { } raw ? string.Join(" ", raw.Textures.Select(t => Path.GetFileName(t.Path))) : "";
+        Console.WriteLine($"  [{m.MaterialIndex}] {m.Name}  tris={m.TriangleCount} skin={m.IsSkin} hair={m.IsHair}  {tex}");
+    }
+    return;
+}
+
+// --erase-test <character> <costume> <part> <materialRegex> <outFolder>: erases a part's triangles of the matching
+// materials in the mesh file (as the Erase mode's export does) and writes it under outFolder (tests)
+if (cli.Length >= 6 && cli[0] == "--erase-test")
+{
+    var root = SF6Viewer.App.Ui.ViewerSettings.Load().GameRoot;
+    using var vfs = SF6Viewer.Formats.Vfs.GameFileSystem.Open(root, SF6Viewer.Formats.Pak.PakKeys.TryLoad(Path.Combine(AppContext.BaseDirectory, "pak_keys.json")));
+    int ch = int.Parse(cli[1]), co = int.Parse(cli[2]), part = int.Parse(cli[3]);
+    var meshPath = SF6Viewer.Formats.Vfs.CostumeScanner.MeshPath(ch, co, part);
+    var bytes = vfs.ReadFile(meshPath) ?? throw new Exception("no mesh " + meshPath);
+    var mesh = SF6Viewer.Formats.Mesh.MeshFile.Read(bytes);
+    var rx = new System.Text.RegularExpressions.Regex(cli[4], System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+    var tris = new List<int>();
+    foreach (var sm in mesh.SubMeshes)
+        if (rx.IsMatch(mesh.MaterialNames[sm.MaterialIndex]))
+            for (int t = sm.IndexStart / 3; t < (sm.IndexStart + sm.IndexCount) / 3; t++) tris.Add(t);
+    var res = SF6Viewer.Formats.Mesh.MeshEraser.Apply(bytes, tris);
+    Console.WriteLine($"erased LOD0 {res.Lod0Erased}/{tris.Count}, other LOD/shadow triangles {res.OtherErased}, LODs {res.LodCount}, shadow LODs {res.ShadowLodCount} (header {res.ShadowHeader}), size {bytes.Length}->{res.Data.Length}");
+    var back = SF6Viewer.Formats.Mesh.MeshFile.Read(res.Data);
+    int degenerate = 0;
+    for (int t = 0; t < back.Indices.Length / 3; t++) if (back.Indices[t * 3] == back.Indices[t * 3 + 1] && back.Indices[t * 3] == back.Indices[t * 3 + 2]) degenerate++;
+    Console.WriteLine($"re-read: {back.Indices.Length / 3} triangles, {degenerate} degenerate, {back.Bones.Count} bones, materials {back.MaterialNames.Count}");
+    var dst = Path.Combine(cli[5], meshPath.Replace('/', Path.DirectorySeparatorChar));
+    Directory.CreateDirectory(Path.GetDirectoryName(dst)!);
+    File.WriteAllBytes(dst, res.Data);
     return;
 }
 
@@ -278,6 +352,8 @@ window.Load += () =>
     imgui = new ImGuiController(gl, window, input, () => SF6Viewer.App.Ui.Theme.Setup(uiSettings.GameRoot));
     app = new ViewerApp(gl, editorStart, editorMode: editorMode || (uiShot && cli.Length > 3 && cli[3] is "mod" or "fusion"));
     if (uiShot) app.ForceTab = cli.Length > 3 ? cli[3] : "char";
+    if (uiShot && Environment.GetEnvironmentVariable("SF6_UI_ERASE") is not null) app.StartEraseModeForTest();
+    if (uiShot && Environment.GetEnvironmentVariable("SF6_UI_SELECT") is { } uiSel) app.SelectMaterialForTest(uiSel);
     // SF6_UPDATE_PREVIEW: --uishot with the "update available" window (needs a build with an older -p:Version)
     if (uiShot && Environment.GetEnvironmentVariable("SF6_UPDATE_PREVIEW") is not null)
     {
@@ -317,7 +393,7 @@ window.Load += () =>
             lastMouse = pos;
             if (ImGui.GetIO().WantCaptureMouse) return;
             var d = pos - prev;
-            if (m.IsButtonPressed(MouseButton.Left)) app.Camera.Orbit(d.X, d.Y);
+            if (m.IsButtonPressed(MouseButton.Left)) { if (!app.EraseBrushActive) app.Camera.Orbit(d.X, d.Y); }
             else if (m.IsButtonPressed(MouseButton.Right) || m.IsButtonPressed(MouseButton.Middle)) app.Camera.Pan(d.X, d.Y);
         };
         mouse.Scroll += (_, wheel) =>
@@ -339,6 +415,7 @@ window.Render += dt =>
         if (cli.Length > 7) app.SetAnimationForSnapshot(cli[7], cli.Length > 8 ? int.Parse(cli[8]) : 0, cli.Length > 9 ? float.Parse(cli[9]) : 0f);
         if (cli.Length > 10) app.WarmUpForSnapshot(int.Parse(cli[10]));
         app.FrameForSnapshot(cli.Length > 4 ? float.Parse(cli[4]) : 0f, cli.Length > 5 ? cli[5] : "full");
+        if (Environment.GetEnvironmentVariable("SF6_ERASE_BRUSH") is { } eraseSpec) { SF6Viewer.App.Rendering.Snapshot.Capture(gl, 1024, 1024, (w, h) => app.RenderScene(w, h), cli[1] + ".before.png"); app.EraseForSnapshot(eraseSpec, 1024, 1024); }
         SF6Viewer.App.Rendering.Snapshot.Capture(gl, 1024, 1024, (w, h) => app.RenderScene(w, h), cli[1]);
         Console.WriteLine(app.Status);
         foreach (var w in app.Warnings) Console.WriteLine("  warning: " + w);
