@@ -29,6 +29,9 @@ public static class Loc
         if (!Fighters.TryGetValue(id, out var n)) return $"esf{id:000}";
         return Zh ? n.zh : n.en;
     }
+    /// <summary>Every known fighter number, in order</summary>
+    public static IReadOnlyList<int> FighterIds => [.. Fighters.Keys.Order()];
+
     public static string FighterEnglish(int id) => Fighters.TryGetValue(id, out var n) ? n.en : $"esf{id:000}";
 
     // esf number → fighter, checked against renders of each costume 001
@@ -349,6 +352,7 @@ public static class Loc
         ["Which costume this mod replaces in game. Another slot moves the whole costume there (meshes, materials, textures, physics chains, color presets); the original slot stays as it is."] = "這個模組在遊戲裡要取代哪一套服裝。選別的槽時，會把整套服裝搬過去（模型、材質、貼圖、物理鏈、配色），原本的槽維持不變。",
         ["In game, costume {0} will show this costume. Always a complete mod."] = "遊戲裡的服裝 {0} 會變成這一套。一定會匯出成完整模組。",
         ["Moving the costume to slot {0:000}..."] = "正在把服裝搬到 {0:000} 槽...",
+        ["{0} textures got a name of their own at slot {1:000}, so they don't replace the textures the slot's own pieces use"] = "{0} 個貼圖在 {1:000} 槽改用自己的名稱，避免蓋掉該槽原本部件使用的貼圖",
         ["Note: slot {0:000} has a part {1:00} this costume doesn't; it stays in game"] = "注意：{0:000} 槽有這套服裝沒有的部位 {1:00}，遊戲裡它會留著",
         ["Slot {0:000}: {1} files moved, materials updated: {2}. Slot {3:000} is unchanged."] = "{0:000} 槽：搬了 {1} 個檔案，更新了 {2} 個材質檔。{3:000} 槽維持原樣。",
         ["Note: hair and cloth physics the game keeps outside the costume folder stay the target slot's; if hair looks stiff in game, that's why."] = "注意：遊戲放在服裝資料夾以外的頭髮／布料物理設定，仍是目標槽的；如果遊戲裡頭髮變僵硬，就是這個原因。",
@@ -471,6 +475,14 @@ public static class Loc
         ["Changing the gloss in {0}..."] = "正在修改 {0} 的光澤度...",
         ["{0}: the opacity of its smaller parts needs an alpha map, which this material doesn't have"] = "{0}：小部位的透明度需要透明度貼圖，但這個材質沒有",
         ["{0}: {1} smaller parts with their own opacity"] = "{0}：{1} 個小部位有自己的透明度",
+        ["Locked"] = "已鎖定",
+        ["Lock"] = "鎖定",
+        ["Locked: the eraser leaves this material alone. Click to unlock."] = "已鎖定：橡皮擦不會擦到這個材質。點一下解除鎖定。",
+        ["Lock: the eraser leaves this material alone (e.g. keep a belt while erasing the jacket around it)."] = "鎖定：橡皮擦不會擦到這個材質（例如擦掉外套時保留皮帶）。",
+        ["{0} locked materials (not erased)"] = "已鎖定 {0} 個材質（不會被擦掉）",
+        ["Tip: the Lock button next to each material below keeps it from being erased."] = "提示：下面每個材質旁的「鎖定」按鈕可以讓它不被擦掉。",
+        ["Unlock all"] = "全部解除鎖定",
+        ["Type any value from {0} to {1} mm (beyond the slider)"] = "可直接輸入 {0} 到 {1} mm 的任何數值（超過滑桿範圍）",
         ["Erase mode"] = "擦除模式",
         ["Left drag: erase    Shift: put back    Alt + left drag: orbit    Right drag: pan    Ctrl+Z: undo"] = "左鍵拖曳：擦除　Shift：補回　Alt + 左鍵：旋轉　右鍵拖曳：平移　Ctrl+Z：復原",
         ["Stop erasing"] = "結束擦除",

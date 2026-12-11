@@ -365,7 +365,7 @@ public static class PetHost
                 int px = (int)(cp.X * sx), py = (int)(cp.Y * sy);
                 bool inside = px >= 0 && py >= 0 && px < fb.X && py < fb.Y;
                 bool onModel = inside && app.HasModel && app.CoverageAt(px, fb.Y - 1 - py, 3) > 0.1f;
-                bool onUi = inside && (menuOpen || _poseWindow || !app.HasModel);
+                bool onUi = inside && (menuOpen || _poseWindow || _guestWindow || !app.HasModel);
                 SetPassthrough(!(onModel || onUi || dragging || viewDrag != 0));
             }
 
@@ -390,6 +390,17 @@ public static class PetHost
                     else if (testAction == "crouch") pet.Crouch = true;
                     else if (testAction == "jump") pet.Jump(0);
                     else if (testAction == "jumpatk") { pet.Jump(1); pet.StageAttack(); }
+                    else if (testAction.StartsWith("guest:"))
+                    {
+                        // guest:fighter:clipSuffix[:ui]
+                        var tp = testAction.Split(':');
+                        int gch = int.Parse(tp[1]);
+                        var moves = pet.GuestMoves(gch).Result;
+                        var gm = moves.FirstOrDefault(m => m.Name.EndsWith(tp[2], StringComparison.OrdinalIgnoreCase));
+                        Console.WriteLine($"guest moves {moves.Count}: {gm?.Name ?? "(not found)"} + {gm?.Rest.Count ?? 0} pieces, hip {gm?.SourceHip:F3}");
+                        if (gm is not null) pet.PlayGuest(gm);
+                        if (tp.Length > 3) { _guestWindow = true; _guestFighter = gch; }
+                    }
                     else if (testAction.StartsWith("pose:"))
                     {
                         // pose:list:clipSuffix[:frame]
@@ -402,9 +413,10 @@ public static class PetHost
                         if (tp.Length > 4) { _poseWindow = true; _poseList = Math.Max(0, pet.MotionLists.ToList().IndexOf(tp[1])); }
                     }
                     else if (Enum.TryParse<PetAction>(testAction, true, out var ta)) pet.Play(ta); Console.WriteLine($"taunts {pet.Count(PetAction.Taunt)}, attacks {pet.Count(PetAction.Attack)}, specials {pet.Count(PetAction.Special)}, wins {pet.Count(PetAction.Win)}"); }
-                if (now - testStart < 0.35) return;
+                double testDelay = double.TryParse(Environment.GetEnvironmentVariable("SF6_PET_DELAY"), System.Globalization.CultureInfo.InvariantCulture, out var td) ? td : 0.35;
+                if (now - testStart < testDelay) return;
                 Console.WriteLine("playing " + pet.CurrentName);
-                if (_poseWindow)
+                if (_poseWindow || _guestWindow)
                 {
                     // With the UI (the pose window): one more ImGui frame, drawn into the capture
                     imgui.Update(0.016f);
@@ -470,6 +482,8 @@ public static class PetHost
 
         if (pet is not null && ps.ShowMotion && app.HasModel) DrawMotionInfo(pet);
         if (pet is not null && _poseWindow && app.HasModel) DrawPoseWindow(pet, ps, save);
+        if (pet is not null && _guestWindow && app.HasModel) DrawGuestWindow(app, pet, ps, save);
+
 
         if (openMenu) { ImGui.OpenPopup("petmenu"); openMenu = false; }
         menuOpen = ImGui.BeginPopup("petmenu");
@@ -498,6 +512,11 @@ public static class PetHost
                 _poseList = li >= 0 ? li : 0;
             }
             if (pet.Pose is not null && ImGui.MenuItem(L("取消固定姿勢", "Stop posing"))) ClearPose(pet, ps, save);
+            if (ImGui.MenuItem(L("其他角色的招式…", "Other fighters' moves..."), null, false, !pet.IsLoading))
+            {
+                _guestWindow = true;
+                if (_guestFighter <= 0) _guestFighter = app.Character == 1 ? 6 : 1;
+            }
             if (pet.IsLoading) ImGui.TextDisabled(L("（動作載入中…）", "(loading motions...)"));
             ImGui.Separator();
             if (ImGui.MenuItem(L("自己隨機做動作", "Act on its own"), null, pet.AutoActions)) { pet.AutoActions = !pet.AutoActions; save(); }
@@ -564,6 +583,75 @@ public static class PetHost
     }
 
     private static bool _poseWindow;
+    private static bool _guestWindow;
+    private static int _guestFighter;
+    private static string _guestFilter = "";
+
+    /// <summary>
+    /// Another fighter's special moves, supers, taunts and win poses, played once on this pet (Zangief throwing a
+    /// Hadouken). Only the joint turns are taken, so the body keeps its own build.
+    /// </summary>
+    private static void DrawGuestWindow(ViewerApp app, PetAnimator pet, PetSettings ps, Action save)
+    {
+        var io = ImGui.GetIO();
+        float h = MathF.Min(io.DisplaySize.Y, MathF.Max(240, io.DisplaySize.Y * 0.5f));
+        ImGui.SetNextWindowPos(new Vector2(0, io.DisplaySize.Y - h), ImGuiCond.Always);
+        ImGui.SetNextWindowSize(new Vector2(io.DisplaySize.X, h), ImGuiCond.Always);
+        ImGui.SetNextWindowBgAlpha(0.88f);
+        bool open = true;
+        bool visible = ImGui.Begin(L("其他角色的招式", "Other fighters' moves") + "##guest", ref open,
+            ImGuiWindowFlags.NoResize | ImGuiWindowFlags.NoMove | ImGuiWindowFlags.NoCollapse | ImGuiWindowFlags.NoSavedSettings);
+        _guestWindow = open;
+        if (!visible) { ImGui.End(); return; }
+
+        var ids = Ui.Loc.FighterIds;
+        if (_guestFighter <= 0 || !ids.Contains(_guestFighter)) _guestFighter = ids.FirstOrDefault(i => i != app.Character);
+        ImGui.SetNextItemWidth(-1);
+        if (ImGui.BeginCombo("##fighter", Ui.Loc.Fighter(_guestFighter), ImGuiComboFlags.HeightLarge))
+        {
+            foreach (int i in ids)
+                if (ImGui.Selectable(Ui.Loc.Fighter(i) + (i == app.Character ? L("（自己）", " (itself)") : ""), i == _guestFighter)) _guestFighter = i;
+            ImGui.EndCombo();
+        }
+        ImGui.SetNextItemWidth(-1);
+        ImGui.InputTextWithHint("##gfilter", L("搜尋招式名稱", "Search"), ref _guestFilter, 64);
+
+        float buttons = ImGui.GetFrameHeightWithSpacing();
+        ImGui.BeginChild("##gmoves", new Vector2(0, -buttons), ImGuiChildFlags.Border, ImGuiWindowFlags.None);
+        var task = pet.GuestMoves(_guestFighter);
+        if (!task.IsCompleted) ImGui.TextDisabled(L("（動作載入中…）", "(loading motions...)"));
+        else if (task.IsFaulted || task.Result.Count == 0) ImGui.TextDisabled(L("（這個角色沒有可用的招式）", "(no moves found)"));
+        else
+        {
+            string? group = null;
+            foreach (var m in task.Result)
+            {
+                if (_guestFilter.Length > 0 && !m.Name.Contains(_guestFilter, StringComparison.OrdinalIgnoreCase)) continue;
+                if (m.Group != group)
+                {
+                    group = m.Group;
+                    ImGui.SeparatorText(group switch
+                    {
+                        "Special" => L("必殺技", "Special moves"),
+                        "Super" => L("超必殺技", "Super arts"),
+                        "Taunt" => L("挑釁", "Taunts"),
+                        _ => L("勝利姿勢", "Win poses"),
+                    });
+                }
+                if (ImGui.Selectable($"{m.Name}  ({m.First.FrameCount:0})##{m.Group}{m.Name}", false))
+                {
+                    if (pet.Pose is not null) ClearPose(pet, ps, save);
+                    pet.PlayGuest(m);
+                }
+            }
+        }
+        ImGui.EndChild();
+
+        if (ImGui.Button(L("完成", "Done"))) _guestWindow = false;
+        ImGui.SameLine();
+        ImGui.TextDisabled(L("點一下招式就會做一次", "Click a move to play it once"));
+        ImGui.End();
+    }
     private static int _poseList;
     private static string _poseFilter = "";
 
@@ -700,6 +788,8 @@ public static class PetHost
         var builder = new ImFontGlyphRangesBuilderPtr(ImGuiNative.ImFontGlyphRangesBuilder_ImFontGlyphRangesBuilder());
         builder.AddRanges(io.Fonts.GetGlyphRangesDefault());
         builder.AddText(text);
+        builder.AddText("其他角色的招式…（自己）（這個角色沒有可用的招式）超必殺技挑釁勝利姿勢點一下招式就會做一次搜尋招式名稱完成");
+        builder.AddText(string.Concat(Ui.Loc.FighterIds.Select(Ui.Loc.Fighter)));
         builder.BuildRanges(out ImVector ranges);   // kept alive: the atlas is built after this returns
         io.Fonts.AddFontFromFileTTF(font, 18f, null, ranges.Data);
         _cjk = true;

@@ -874,6 +874,7 @@ public static class RecolorExporter
 
         // 1. Files already in the export under the source slot → the target slot
         var moved = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);   // old relative path → new
+        int renamedTextures = 0;
         foreach (var (src, dst) in new[] { (SlotDir(ch, source), SlotDir(ch, target)), (StreamingSlotDir(ch, source), StreamingSlotDir(ch, target)) })
         {
             var dir = Local(src);
@@ -882,6 +883,15 @@ public static class RecolorExporter
             {
                 var rel = Rel(f);
                 var nrel = dst + Rename(rel[src.Length..]);
+                // A texture whose new name is one the game (or another mod) already has at the target slot keeps a name
+                // of its own: the fused-in pieces of the target costume use that texture under its name (e.g. vanilla
+                // C1's dress takes esf004_001_01_ClothA_ALBD), and the moved C2 ClothA would take its place
+                if (nrel.Contains(".tex.", StringComparison.OrdinalIgnoreCase) && Sf6Paths.ResolveTexture(vfs, Resource(nrel)) is not null)
+                {
+                    int t = nrel.IndexOf(".tex.", StringComparison.OrdinalIgnoreCase);
+                    nrel = $"{nrel[..t]}_s{source:000}{nrel[t..]}";
+                    renamedTextures++;
+                }
                 Directory.CreateDirectory(Path.GetDirectoryName(Local(nrel))!);
                 File.Move(f, Local(nrel), true);
                 moved[rel] = nrel;
@@ -943,6 +953,8 @@ public static class RecolorExporter
             int dot = r.LastIndexOf('.');
             return dot > 0 && r[(dot + 1)..].All(char.IsDigit) ? r[..dot] : r;
         }
+        if (renamedTextures > 0)
+            log(string.Format(Loc("{0} textures got a name of their own at slot {1:000}, so they don't replace the textures the slot's own pieces use"), renamedTextures, target));
         var texMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         foreach (var (o, n) in moved)
             if (o.Contains(".tex.", StringComparison.OrdinalIgnoreCase)) texMap[Resource(o)] = Resource(n);

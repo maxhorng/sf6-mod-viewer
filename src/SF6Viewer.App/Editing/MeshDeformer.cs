@@ -223,8 +223,8 @@ public static class MeshDeformer
         int pushedCount = 0;
         if (settings.AutoAntiClip && bodyCollider is { TriangleCount: > 0 })
         {
-            float marginM = Math.Clamp(settings.ClearanceMm, 0f, 30f) * 0.001f;
-            float maxDepthM = Math.Clamp(settings.MaxDepthMm, 5f, 150f) * 0.001f;
+            float marginM = Math.Clamp(settings.ClearanceMm, 0f, 200f) * 0.001f;
+            float maxDepthM = Math.Clamp(settings.MaxDepthMm, 5f, 500f) * 0.001f;
 
             var pushVec = new Vector3[wCount];
             var pushDir = new Vector3[wCount];

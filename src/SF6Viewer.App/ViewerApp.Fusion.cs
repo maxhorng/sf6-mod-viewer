@@ -93,6 +93,28 @@ public sealed partial class ViewerApp
             LoadCostume(_settings.LastCharacter, _settings.LastCostume, frame: false);
     }
 
+    /// <summary>
+    /// A fit setting: a slider over the usual range, and a box beside it to type any value up to the hard limits (past the
+    /// slider's end). True when a change is finished (slider let go, or Enter / leaving the box).
+    /// </summary>
+    private static bool FitSlider(string id, ref float v, float sliderMin, float sliderMax, string format, float hardMin, float hardMax)
+    {
+        bool done = false;
+        float boxW = 72f;
+        ImGui.SetNextItemWidth(MathF.Max(40, ImGui.GetContentRegionAvail().X - boxW - ImGui.GetStyle().ItemSpacing.X));
+        float s = Math.Clamp(v, sliderMin, sliderMax);
+        // Past the slider's range: the slider shows its end, the box the real value
+        if (ImGui.SliderFloat("##" + id, ref s, sliderMin, sliderMax, v < sliderMin || v > sliderMax ? "" : format)) v = s;
+        if (ImGui.IsItemDeactivatedAfterEdit()) done = true;
+        ImGui.SameLine();
+        ImGui.SetNextItemWidth(-1);
+        float typed = v;
+        if (ImGui.InputFloat("##" + id + "in", ref typed, 0, 0, "%.1f")) v = Math.Clamp(typed, hardMin, hardMax);
+        if (ImGui.IsItemDeactivatedAfterEdit()) done = true;
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip(Loc.F("Type any value from {0} to {1} mm (beyond the slider)", hardMin, hardMax));
+        return done;
+    }
+
     private void PollFusion()
     {
         if (_fusionBPick is { IsCompleted: true } pick)
@@ -122,7 +144,9 @@ public sealed partial class ViewerApp
                     _fusionInfo = (res.TotalPushedVertices > 0
                         ? Loc.F("Fusion active: {0} materials, {1} clipping vertices pushed out", kept, res.TotalPushedVertices.ToString("N0"))
                         : Loc.F("Fusion active: {0} materials", kept)) + physNote;
-                    LoadCostume(_settings.LastCharacter, _settings.LastCostume, frame: false);
+                    // Each rebuild changes the fused files, so the costume's fingerprint (where its edits are kept) changes
+                    // too: the edits made on the previous build come along, or opacity and colors would reset every time
+                    LoadCostume(_settings.LastCharacter, _settings.LastCostume, frame: false, carryEditsFrom: _activeModId);
                 }
                 else
                 {
@@ -688,20 +712,20 @@ public sealed partial class ViewerApp
                         bool changed = false;
                         float inf = e.Deform.InflateMm;
                         Theme.Row(Loc.T("Inflate (mm)"), 96); ImGui.SetNextItemWidth(-1);
-                        if (ImGui.SliderFloat("##inf", ref inf, -10f, 25f, "%.1f mm")) e.Deform.InflateMm = inf;
-                        if (ImGui.IsItemDeactivatedAfterEdit()) changed = true;
+                        if (FitSlider("inf", ref inf, -10f, 25f, "%.1f mm", -100f, 200f)) changed = true;
+                        e.Deform.InflateMm = inf;
 
                         if (e.Deform.AutoAntiClip)
                         {
                             float clr = e.Deform.ClearanceMm;
                             Theme.Row(Loc.T("Clearance (mm)"), 96); ImGui.SetNextItemWidth(-1);
-                            if (ImGui.SliderFloat("##clr", ref clr, 0f, 15f, "%.1f mm")) e.Deform.ClearanceMm = clr;
-                            if (ImGui.IsItemDeactivatedAfterEdit()) changed = true;
+                            if (FitSlider("clr", ref clr, 0f, 15f, "%.1f mm", 0f, 200f)) changed = true;
+                            e.Deform.ClearanceMm = clr;
 
                             float dep = e.Deform.MaxDepthMm;
                             Theme.Row(Loc.T("Search depth"), 96); ImGui.SetNextItemWidth(-1);
-                            if (ImGui.SliderFloat("##dep", ref dep, 10f, 120f, "%.0f mm")) e.Deform.MaxDepthMm = dep;
-                            if (ImGui.IsItemDeactivatedAfterEdit()) changed = true;
+                            if (FitSlider("dep", ref dep, 10f, 120f, "%.0f mm", 5f, 500f)) changed = true;
+                            e.Deform.MaxDepthMm = dep;
 
                             int sm = e.Deform.SmoothPasses;
                             Theme.Row(Loc.T("Smooth passes"), 96); ImGui.SetNextItemWidth(-1);

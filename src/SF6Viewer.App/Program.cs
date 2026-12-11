@@ -260,6 +260,20 @@ if (cli.Length >= 5 && cli[0] == "--fusion-test")
     return;
 }
 
+// --moves <character>...: the special / super move clip names of fighters (tests)
+if (cli.Length >= 2 && cli[0] == "--moves")
+{
+    var root = SF6Viewer.App.Ui.ViewerSettings.Load().GameRoot;
+    using var vfs = SF6Viewer.Formats.Vfs.GameFileSystem.Open(root, SF6Viewer.Formats.Pak.PakKeys.TryLoad(Path.Combine(AppContext.BaseDirectory, "pak_keys.json")));
+    foreach (var a in cli.Skip(1))
+    {
+        int ch = int.Parse(a);
+        foreach (var e in SF6Viewer.Formats.Motion.MotionCatalog.Find(vfs, ch).Where(e => e.Label.StartsWith("specialskill") || e.Label.StartsWith("superarts")))
+            Console.WriteLine($"{ch} {e.Label}: " + string.Join(" ", SF6Viewer.Formats.Motion.MotionCatalog.ReadFighterClips(vfs, ch, e).Select(c => c.Name[7..])));
+    }
+    return;
+}
+
 // --partinfo <character> <costume> <part>: a costume part's materials and triangle counts (SF6_OVERLAY=mod folders; tests)
 if (cli.Length >= 4 && cli[0] == "--partinfo")
 {

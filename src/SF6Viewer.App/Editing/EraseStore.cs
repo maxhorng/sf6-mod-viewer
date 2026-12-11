@@ -57,8 +57,65 @@ public sealed class EraseStore
         _dirty = true;
     }
 
+    // ------------------------------------------------------------------ locked materials
+
+    private static string LockPath => Environment.GetEnvironmentVariable("SF6_LOCK_FILE") ?? Path.Combine(AppContext.BaseDirectory, "erase_locks.json");   // env: tests
+    /// <summary>"esf016_001" → material keys ("01 Body|esf_ClothA_Belt") the eraser leaves alone. Per costume, not per
+    /// mod: a fusion rebuild or another mod version keeps them (same material names).</summary>
+    private Dictionary<string, HashSet<string>>? _locks;
+    private bool _locksDirty;
+
+    private Dictionary<string, HashSet<string>> Locks
+    {
+        get
+        {
+            if (_locks is not null) return _locks;
+            try
+            {
+                _locks = File.Exists(LockPath)
+                    ? (JsonSerializer.Deserialize<Dictionary<string, List<string>>>(File.ReadAllText(LockPath)) ?? [])
+                        .ToDictionary(kv => kv.Key, kv => new HashSet<string>(kv.Value, StringComparer.Ordinal))
+                    : [];
+            }
+            catch { _locks = []; }
+            return _locks;
+        }
+    }
+
+    public bool IsLocked(string costume, string materialKey) => Locks.TryGetValue(costume, out var s) && s.Contains(materialKey);
+
+    public int LockedCount(string costume) => Locks.TryGetValue(costume, out var s) ? s.Count : 0;
+
+    public void SetLocked(string costume, string materialKey, bool locked)
+    {
+        if (!Locks.TryGetValue(costume, out var s)) Locks[costume] = s = new HashSet<string>(StringComparer.Ordinal);
+        if (locked ? !s.Add(materialKey) : !s.Remove(materialKey)) return;
+        if (s.Count == 0) Locks.Remove(costume);
+        _locksDirty = true;
+        SaveLocks();
+    }
+
+    public void UnlockAll(string costume)
+    {
+        if (Locks.Remove(costume)) { _locksDirty = true; SaveLocks(); }
+    }
+
+    private void SaveLocks()
+    {
+        if (!_locksDirty || _locks is null) return;
+        _locksDirty = false;
+        try
+        {
+            var tmp = LockPath + ".tmp";
+            File.WriteAllText(tmp, JsonSerializer.Serialize(_locks.ToDictionary(kv => kv.Key, kv => kv.Value.Order().ToList())));
+            File.Move(tmp, LockPath, overwrite: true);
+        }
+        catch { _locksDirty = true; }
+    }
+
     public void SaveIfChanged()
     {
+        SaveLocks();
         if (!_dirty) return;
         _dirty = false;
         try

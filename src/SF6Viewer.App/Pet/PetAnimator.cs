@@ -8,6 +8,10 @@ namespace SF6Viewer.App.DesktopPet;
 
 public enum PetAction { Taunt, Attack, Special, Win }
 
+/// <summary>A move of any fighter, for playing it on the pet (another fighter's moves are retargeted, see
+/// <see cref="MotionClip.RetargetScale"/>)</summary>
+public sealed record GuestMove(int Character, string Group, string Name, MotionClip First, List<MotionClip> Rest, float SourceHip);
+
 /// <summary>
 /// Desktop pet motion: loops the fighting stance (or walk / crouch) and plays one-shot actions (taunts, normals,
 /// specials, win poses) on request, cross-fading between clips so the switches don't pop.
@@ -385,9 +389,83 @@ public sealed partial class PetAnimator
         return ((Walk > 0 ? _walkF : Walk < 0 ? _walkB : null) ?? _idle, Kind.Loop);
     }
 
+    // ------------------------------------------------------------------ other fighters' moves
+
+    private readonly Dictionary<int, Task<List<GuestMove>>> _guests = [];
+    private Skeleton? _skeleton;
+
+    /// <summary>A fighter's special moves, supers, taunts and win poses (read in the background on first use)</summary>
+    public Task<List<GuestMove>> GuestMoves(int character)
+    {
+        lock (_guests)
+        {
+            if (!_guests.TryGetValue(character, out var t)) _guests[character] = t = Task.Run(() => LoadGuest(character));
+            return t;
+        }
+    }
+
+    /// <summary>The other fighter's side of a move or a damage piece: never played alone</summary>
+    [GeneratedRegex(@"(^|_)(SAD\d*|CAD\d*|SPD|DMG|TEST|MISS|HIT)(_|$)", RegexOptions.IgnoreCase)]
+    private static partial Regex GuestSkip();
+
+    [GeneratedRegex(@"_(LOOP|END|LAND)$", RegexOptions.IgnoreCase)]
+    private static partial Regex GuestPiece();
+
+    private List<GuestMove> LoadGuest(int character)
+    {
+        var lists = MotionCatalog.Find(_vfs, character);
+        // The fighter's hip height (stance), to scale the moves' up-and-down and travel to this fighter's size
+        float hip = 0;
+        if (lists.FirstOrDefault(l => l.Label == "basic/idle") is { } idle)
+        {
+            var clips = MotionCatalog.ReadFighterClips(_vfs, character, idle);
+            var std = clips.FirstOrDefault(c => c.Name.EndsWith("STD_Loop", StringComparison.OrdinalIgnoreCase)) ?? clips.FirstOrDefault();
+            uint h = MotlistFile.BoneHash("C_Hip");
+            if (std?.Bones.FirstOrDefault(b => b.BoneHash == h)?.SamplePosition(0) is { } p) hip = p.Y;
+        }
+        var result = new List<GuestMove>();
+        (string prefix, string group)[] groups = [("specialskill/", "Special"), ("superarts/", "Super"), ("etc/provocative", "Taunt"), ("etc/win", "Win")];
+        foreach (var (prefix, group) in groups)
+            foreach (var e in lists.Where(l => l.Label.StartsWith(prefix)))
+            {
+                List<MotionClip> clips;
+                try { clips = MotionCatalog.ReadFighterClips(_vfs, character, e); } catch { continue; }
+                foreach (var c in clips)
+                {
+                    if (c.FrameCount <= 5 || GuestSkip().IsMatch(c.Name) || GuestPiece().IsMatch(c.Name)) continue;
+                    if (c.Name.Contains("_AIR", StringComparison.OrdinalIgnoreCase)) continue;   // done in the air: would float
+                    // Its loop / end pieces ("TATSUMAKI_START" > "_LOOP" > "_END")
+                    string stem = Stem(c.Name);
+                    var rest = new List<MotionClip>();
+                    foreach (var piece in new[] { "_LOOP", "_END", "_LAND" })
+                        if (clips.FirstOrDefault(n => n != c && n.Name.Equals(stem + piece, StringComparison.OrdinalIgnoreCase)) is { } n) rest.Add(n);
+                    string name = c.Name.Length > 7 && c.Name.StartsWith("esf", StringComparison.OrdinalIgnoreCase) ? c.Name[7..] : c.Name;
+                    result.Add(new GuestMove(character, group, name, c, rest, hip));
+                }
+            }
+        return result;
+    }
+
+    /// <summary>Plays a move of any fighter once (another fighter's on this body)</summary>
+    public void PlayGuest(GuestMove m)
+    {
+        if (IsLoading) return;
+        float scale = 0;
+        if (m.Character != _character)
+            scale = _skeleton is { } sk && sk.BindHipHeight > 0.01f && m.SourceHip > 0.01f ? Math.Clamp(sk.BindHipHeight / m.SourceHip, 0.5f, 2f) : 1f;
+        foreach (var c in m.Rest.Prepend(m.First))
+        {
+            c.RetargetScale = scale;
+            lock (_source) _source[c] = $"{Ui.Loc.FighterEnglish(m.Character)} {m.Group}";
+        }
+        Start(m.First, Kind.Once, attack: true);
+        foreach (var n in m.Rest) _queue.Enqueue(n);
+    }
+
     public void Update(float dt, Skeleton skeleton)
     {
         if (skeleton.IsEmpty) return;
+        _skeleton = skeleton;
         if (!_pruned && _loading.IsCompleted) Prune(skeleton);
         if (_pending is { } p && !IsLoading) { _pending = null; Play(p); }
 

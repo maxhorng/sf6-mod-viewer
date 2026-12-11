@@ -89,6 +89,7 @@ public sealed class AnimationController
         _loading!.Wait();
         _faceLoading?.Wait();
         Poll();
+        if (Environment.GetEnvironmentVariable("SF6_LIST_CLIPS") is not null) for (int k = 0; k < _clips.Count; k++) Console.WriteLine($"clip {k}: {_clips[k].Name} ({_clips[k].FrameCount})");
         _clipIdx = Math.Clamp(clip, 0, Math.Max(0, _clips.Count - 1));
         Frame = frame;
         Playing = false;

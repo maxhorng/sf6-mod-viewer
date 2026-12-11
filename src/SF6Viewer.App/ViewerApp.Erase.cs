@@ -60,6 +60,28 @@ public sealed partial class ViewerApp
 
     private int ErasedCount => _model.Parts.Sum(p => p.Erased.Count);
 
+    /// <summary>Locks are per costume (any mod / fusion build of it), by material</summary>
+    private string LockCostumeKey => MaterialEditStore.CostumeKey(_settings.LastCharacter, _settings.LastCostume, null);
+
+    private bool IsEraseLocked(GpuPart p, CpuMaterial m) => _erase.IsLocked(LockCostumeKey, MaterialEditStore.MaterialKey(p.Label, m.Name));
+
+    /// <summary>The lock button of a material row (Edit tab): a locked material can't be erased</summary>
+    private void DrawLockButton(string materialKey)
+    {
+        bool locked = _erase.IsLocked(LockCostumeKey, materialKey);
+        if (locked)
+        {
+            ImGui.PushStyleColor(ImGuiCol.Button, new Vector4(0.85f, 0.55f, 0.15f, 1f));
+            ImGui.PushStyleColor(ImGuiCol.ButtonHovered, new Vector4(0.95f, 0.65f, 0.25f, 1f));
+            ImGui.PushStyleColor(ImGuiCol.Text, new Vector4(0.1f, 0.08f, 0.05f, 1f));
+        }
+        if (ImGui.SmallButton((locked ? Loc.T("Locked") : Loc.T("Lock")) + "##lock")) _erase.SetLocked(LockCostumeKey, materialKey, !locked);
+        if (locked) ImGui.PopStyleColor(3);
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip(locked ? Loc.T("Locked: the eraser leaves this material alone. Click to unlock.")
+                                    : Loc.T("Lock: the eraser leaves this material alone (e.g. keep a belt while erasing the jacket around it)."));
+    }
+
     private void SaveErase(GpuPart p)
     {
         _erase.Set(EraseCostumeKey, p.Label, EraseStore.Fingerprint(p.Mesh), p.Erased);
@@ -98,7 +120,7 @@ public sealed partial class ViewerApp
         if (_eraseStroke && ImGui.IsMouseDown(ImGuiMouseButton.Left))
         {
             var hits = EraseBrush.Pick(_model, _lastViewProj, mouse, io.DisplaySize, _eraseRadius, _eraseDepthCm / 100f,
-                _eraseClothesOnly, restore, CanErase);
+                _eraseClothesOnly, restore, CanErase, IsEraseLocked);
             foreach (var h in hits)
             {
                 var changed = h.Triangles.Where(t => restore ? h.Part.Erased.Remove(t) : h.Part.Erased.Add(t)).ToArray();
@@ -175,6 +197,12 @@ public sealed partial class ViewerApp
         ImGui.SliderFloat("##edep", ref _eraseDepthCm, 0.5f, 40f, "%.1f cm");
         Theme.HelpTip(Loc.T("How far behind the surface under the mouse the brush still reaches. Small: only the outer layer. Large: also the layers below it (a jacket and the shirt under it)."));
         ImGui.Checkbox(Loc.T("Clothes only (keep the skin)") + "##eclothes", ref _eraseClothesOnly);
+        int locks = _erase.LockedCount(LockCostumeKey);
+        ImGui.PushTextWrapPos(0);
+        ImGui.TextColored(locks > 0 ? Theme.Mod : Theme.TextDim, locks > 0 ? Loc.F("{0} locked materials (not erased)", locks)
+            : Loc.T("Tip: the Lock button next to each material below keeps it from being erased."));
+        ImGui.PopTextWrapPos();
+        if (locks > 0 && ImGui.Button(Loc.T("Unlock all") + "##eunlock", new Vector2(-1, 0))) _erase.UnlockAll(LockCostumeKey);
 
         if (_model.Parts.Any(p => !CanErase(p)))
         {
@@ -228,7 +256,7 @@ public sealed partial class ViewerApp
         _eraseMode = true;   // the pose holds still from here, like in the viewer
         var screen = new Vector2(width, height);
         var vp = Camera.View * Camera.Projection(width / (float)height);
-        var hits = EraseBrush.Pick(_model, vp, new Vector2(F(0), F(1)) * screen, screen, F(2), F(3) / 100f, true, a.Length > 4, CanErase);
+        var hits = EraseBrush.Pick(_model, vp, new Vector2(F(0), F(1)) * screen, screen, F(2), F(3) / 100f, true, a.Length > 4, CanErase, IsEraseLocked);
         foreach (var h in hits)
         {
             foreach (int t in h.Triangles) { if (a.Length > 4) h.Part.Erased.Remove(t); else h.Part.Erased.Add(t); }

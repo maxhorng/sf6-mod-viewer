@@ -101,7 +101,7 @@ public sealed partial class ViewerApp : IDisposable
     /// <summary>For --snapshot: pose the model with a clip (motion list label substring, clip index, frame).</summary>
     public void SetAnimationForSnapshot(string motlistLabel, int clip, float frame)
     {
-        if (_vfs is not null) _anim.SelectForSnapshot(_vfs, _settings.LastCharacter, motlistLabel, clip, frame);
+        if (_vfs is not null) _anim.SelectForSnapshot(_vfs, int.TryParse(Environment.GetEnvironmentVariable("SF6_ANIM_CHAR"), out int ac) ? ac : _settings.LastCharacter, motlistLabel, clip, frame);
     }
 
     /// <summary>For --snapshot: play the animation (and physics) for a number of 60 fps frames before capturing.</summary>
@@ -176,7 +176,7 @@ public sealed partial class ViewerApp : IDisposable
 
     // ------------------------------------------------------------------ loading
 
-    private void LoadCostume(int character, int costume, bool frame)
+    private void LoadCostume(int character, int costume, bool frame, string? carryEditsFrom = null)
     {
         if (_vfs is null) return;
         if (_fusionForKey >= 0 && _fusionForKey != character * 1000 + costume) ClearFusion(reload: false);
@@ -192,8 +192,19 @@ public sealed partial class ViewerApp : IDisposable
         var preset = _settings.LastColor >= 0 ? CostumeColorPreset.PresetPath(character, costume, _settings.LastColor) : null;
         var parts = CostumeScanner.Resolve(vfs, character, costume);
         _activeModId = MaterialEditStore.ModFingerprint(vfs, parts);
+        if (carryEditsFrom is not null) CarryEdits(carryEditsFrom);
         _model.Edits = _edits.For(MaterialEditStore.CostumeKey(character, costume, _activeModId));
         StartLoad(parts, frame, preset);
+    }
+
+    /// <summary>After the costume's files changed under it (a fusion rebuild): its edits, kept under the old fingerprint,
+    /// are copied to the new one when that has none yet</summary>
+    private void CarryEdits(string? oldModId)
+    {
+        var (ch, co) = (_settings.LastCharacter, _settings.LastCostume);
+        if (oldModId == _activeModId || !_edits.HasEdits(ch, co, oldModId) || _edits.HasEdits(ch, co, _activeModId)) return;
+        _edits.CopyCostumeEdits(ch, co, oldModId, _activeModId);
+        _edits.MarkChanged();
     }
 
     private void LoadManual(string input, bool frame)
@@ -264,7 +275,7 @@ public sealed partial class ViewerApp : IDisposable
             int tris = _model.Parts.Sum(p => p.Triangles);
             _status = Loc.F("Loaded {0} parts, {1} triangles ({2}s)", m.Parts.Count, tris.ToString("N0"), _loadTimer.Elapsed.TotalSeconds.ToString("F1"))
                       + (m.Warnings.Count > 0 ? Loc.F(", {0} warnings", m.Warnings.Count) : "");
-            DebugConsole.Log($"Loaded esf{_settings.LastCharacter:000}/{_settings.LastCostume:000} col={_settings.LastColor}: {m.Parts.Count} parts, {tris:N0} tris, {m.Errors.Count} errors, {m.Warnings.Count} warnings");
+            DebugConsole.Log($"Loaded esf{_settings.LastCharacter:000}/{_settings.LastCostume:000} col={_settings.LastColor}: {m.Parts.Count} parts, {tris:N0} tris, {m.Errors.Count} errors, {m.Warnings.Count} warnings, mod {_activeModId ?? "-"}, {_model.Edits?.Count ?? 0} edits");
         }
         else
         {
@@ -973,6 +984,8 @@ public sealed partial class ViewerApp : IDisposable
                 }
                 if (ImGui.IsItemHovered()) hover = key;
                 ImGui.SameLine();
+                DrawLockButton(key);
+                ImGui.SameLine();
                 string tag = mat.Skin ? Loc.T("(skin)") : mat.Eye ? Loc.T("(eye)") : mat.SoftAlpha ? Loc.T("(hair)") : "";
                 if (mat.AlbedoBaked || mat.AtosBaked) tag += " " + Loc.T("(exported)");
                 if (ImGui.Selectable($"{mat.Name} {tag}##sel", _selectedMat == key))
@@ -1305,7 +1318,8 @@ public sealed partial class ViewerApp : IDisposable
         }
         if (metal) ImGui.TextDisabled(Loc.T("In game, metal mirrors the stage, so it looks brighter and shinier than here"));
         if (DrawOpacity(e.Opacity) is float op) { e.Opacity = op; changed = true; }
-        if (changed) _edits.MarkChanged();
+        // An unticked material shows none of its edit: a change turns it back on, or the slider would seem to do nothing
+        if (changed) { e.Enabled = true; _edits.MarkChanged(); }
         ImGui.Unindent(28);
         ImGui.Spacing();
     }

@@ -64,6 +64,12 @@ public sealed class MotionClip
     public float FrameRate = 60;
     public int MotionId = -1;
     public List<BoneAnim> Bones = [];
+    /// <summary>
+    /// 0 = the clip's own fighter. Above 0: a clip of another fighter played on this one (desktop pet). Only its
+    /// rotations are used, so the limbs keep this fighter's lengths; the root and the hip move by this scale
+    /// (this fighter's hip height / the other's).
+    /// </summary>
+    public float RetargetScale;
     public float Duration => FrameRate > 0 ? FrameCount / FrameRate : 0;
 }
 

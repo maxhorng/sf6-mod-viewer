@@ -18,7 +18,7 @@ public static class EraseBrush
     /// <param name="depthRange">How far behind the front surface the brush still reaches (meters)</param>
     /// <param name="restore">Pick erased triangles (to put back) instead of visible ones</param>
     public static List<Hit> Pick(ModelRenderer model, Matrix4x4 viewProj, Vector2 mouse, Vector2 screen, float radius,
-        float depthRange, bool clothesOnly, bool restore, Func<GpuPart, bool> canEdit)
+        float depthRange, bool clothesOnly, bool restore, Func<GpuPart, bool> canEdit, Func<GpuPart, CpuMaterial, bool>? locked = null)
     {
         // A small depth buffer over the brush square (2 px cells): the nearest drawn surface at every spot, so the
         // brush takes what is visible there (plus the depth range behind it), also on surfaces that curve away
@@ -60,6 +60,7 @@ public static class EraseBrush
                 if (d < 0 || part.Erased.Contains(t) != restore) continue;
                 var (_, _, mat, group) = part.Draws[d];
                 if (mat.Hidden || part.HiddenGroups.Contains(group) || clothesOnly && mat.Skin) continue;
+                if (!restore && locked is not null && locked(part, mat)) continue;   // locked: the brush leaves it alone
                 var a = scr[idx[t * 3]]; var b = scr[idx[t * 3 + 1]]; var c = scr[idx[t * 3 + 2]];
                 if (a.Z <= 0 || b.Z <= 0 || c.Z <= 0) continue;
                 var center = (a + b + c) / 3f;

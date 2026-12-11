@@ -62,6 +62,8 @@ Desktop pet: the big blue button at the bottom left. Right-click the pet for
 its menu. "Side-scrolling mode" there: A/D walk left/right, W jump, S crouch,
 click anywhere else to attack. "Choose a motion / pose..." in the menu
 lists every motion: play one in a loop, or hold one frame as a fixed pose.
+"Other fighters' moves..." plays another fighter's special moves, supers,
+taunts and win poses on this one.
 
 Mod Editor (standalone button above Desktop Pet, or Edit tab):
 - Import a mod .zip or folder without installing it (with part filters for
@@ -69,6 +71,7 @@ Mod Editor (standalone button above Desktop Pet, or Edit tab):
 - Edit colors, metal, gloss, skin shine and sweat, and opacity (see-through or 0% hidden),
   for a whole material or for each of its color regions.
 - Erase mode (Edit tab): rub out unwanted parts of the clothes with the mouse.
+  "Lock" next to a material keeps the eraser off it.
 - Outfit Fusion (Fusion tab): combine body and clothing meshes from different
   mods, costumes or fighters, with seam-safe inflate, XYZ offset, one-click Auto Anti-Clipping,
   color preset baking, and chain / Havok cloth physics preservation.
@@ -101,6 +104,7 @@ source code: https://github.com/maxhorng/sf6-mod-viewer
 桌寵模式：左下角的藍色大按鈕。在桌寵身上按右鍵可以打開選單，
 選單裡的「橫向移動模式」：A／D 左右走、W 跳、S 蹲，點其他地方攻擊。
 選單裡的「選擇動作／姿勢…」列出所有動作：可以重複播放，或停在一格當成固定姿勢。
+選單裡的「其他角色的招式…」可以讓桌寵做其他角色的必殺技、超必殺技、挑釁和勝利姿勢。
 
 模組編輯器（左下獨立「模組編輯器」按鈕，或「編輯」分頁）：
 - 不用安裝就能匯入模組 .zip 或資料夾（支援身體／衣服、頭髮、頭部、配色預設分件篩選），
@@ -108,6 +112,7 @@ source code: https://github.com/maxhorng/sf6-mod-viewer
 - 調整顏色、金屬感、光澤、肌膚油光和汗水，以及不透明度（半透明，0% 隱形），
   可以整個材質一起改，也可以分顏色區域個別改。
 - 擦除模式（「編輯」分頁）：用滑鼠像橡皮擦一樣擦掉不要的衣服部分。
+  材質旁的「鎖定」按鈕可以讓它不被擦掉。
 - 服裝融合（「服裝融合」分頁）：將不同模組、服裝或角色的身體與衣服合併，
   支援無縫膨脹、XYZ 位移、一鍵防破圖、自動烘焙配色與保留 chain／Havok 布料物理。
   「加入部件」只把模組新增的部件（鬍子、陰毛……）加到目前的服裝。

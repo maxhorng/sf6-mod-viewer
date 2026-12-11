@@ -770,16 +770,26 @@ public sealed partial class Skeleton
         }
     }
 
+    /// <summary>This skeleton's hip (C_Hip) height in its bind pose, local to its parent; 0 without one</summary>
+    public float BindHipHeight => HipIndex >= 0 ? _bindParts[HipIndex].t.Y : 0;
+    private int HipIndex => _hip ??= _names.IndexOf("C_Hip");
+    private int? _hip;
+
     private (Vector3 s, Quaternion r, Vector3 t)[] Sample(MotionClip clip, float frame, bool inPlace)
     {
         var locals = _bindParts.ToArray();
+        bool guest = clip.RetargetScale > 0;   // another fighter's clip: rotations only, see MotionClip.RetargetScale
         foreach (var anim in clip.Bones)
         {
             if (!_byHash.TryGetValue(anim.BoneHash, out int i)) continue;
             var (s, r, t) = locals[i];
-            if (anim.SamplePosition(frame) is { } p) t = p;
+            if (anim.SamplePosition(frame) is { } p)
+            {
+                if (!guest) t = p;
+                else if (_parents[i] < 0 || i == HipIndex) t = p * clip.RetargetScale;
+            }
             if (anim.SampleRotation(frame) is { } q) r = q;
-            if (anim.SampleScale(frame) is { } sc) s = sc;
+            if (!guest && anim.SampleScale(frame) is { } sc) s = sc;
             if (inPlace && _parents[i] < 0) t = new Vector3(0, t.Y, 0);
             locals[i] = (s, r, t);
         }
