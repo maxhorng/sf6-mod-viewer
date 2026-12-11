@@ -341,10 +341,18 @@ public static class OutfitFusion
             else if (dlcSlots.Count == 0)
                 requiredExportSlot = officialCostumes.Max();
             else
-                slotLockError = $"Cannot export meshes combined from two different official DLC costumes (Costume {dlcSlots[0]} and Costume {dlcSlots[1]}).";
+            {
+                // Two official DLC costumes: the export goes to the costume being edited (Source A's) when it is one of
+                // them, else the first. The other costume's textures are copied into the export (mvfusion), so the
+                // pieces keep their look; its own cloth simulation stays with its own slot
+                requiredExportSlot = dlcSlots.Contains(sourceA.Costume) ? sourceA.Costume : dlcSlots[0];
+                warnings.Add("Combines two official DLC costumes: the export goes to the slot shown below. Both DLC costumes must be owned for it to show in game.");
+            }
         }
+        // Another fighter's official clothes: retargeted onto this skeleton, their textures read from the game
+        // (mvfusion), so they export like a mod's. Only their own cloth simulation stays behind (see the Havok note below)
         if (officialFromOtherFighter)
-            slotLockError ??= "Clothes from another fighter's official game costume can be previewed but not exported. Cross-fighter export is only available for third-party mods.";
+            warnings.Add("Uses another fighter's official costume: the export uses that costume's textures from the game, so it must be owned for it to show in game.");
         int effectiveExportSlot = requiredExportSlot ?? costume;
 
         // Load Source A & Source B color presets so cross-costume / renamed Source B clothes keep their full colors

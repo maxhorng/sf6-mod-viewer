@@ -25,6 +25,7 @@ A standalone 3D viewer for Street Fighter 6 costumes and mods. It reads the game
 - **Strict mode:** like the game, show no model when a file is broken or missing, and list why. Useful to find which mod breaks a character.
 - **F5 reload:** after you install or edit a mod, only the changed files are re-read.
 - **UI language:** English and Traditional Chinese.
+- **Interface size:** drag the left panel's right edge to widen it; the View tab's Interface section sets the text size (75% to 300%). By default it follows Windows' display scaling, so 4K screens get a readable interface.
 
 ## Requirements
 
@@ -127,6 +128,7 @@ This is an unofficial fan-made tool. It is not affiliated with, endorsed by or s
 - **嚴格模式：** 像遊戲一樣，檔案壞掉或缺檔時不顯示模型，並列出原因，方便找出是哪個模組讓角色壞掉。
 - **F5 重新載入：** 裝好或改了模組，按一下就更新。
 - **介面語言：** 繁體中文和英文。
+- **介面大小：** 拖曳左邊面板的右邊緣可以拉寬；「畫面」分頁的「介面」區可以調整文字大小（75% 到 300%）。預設跟隨 Windows 的顯示縮放比例，4K 螢幕也看得清楚。
 
 ### 執行
 

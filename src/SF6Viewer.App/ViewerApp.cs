@@ -421,6 +421,66 @@ public sealed partial class ViewerApp : IDisposable
 
     private const float PanelWidth = 400;
     private string _search = "";
+
+    /// <summary>The left panel's width: the user's (dragged) or the default for the interface size, and never more
+    /// than 80 % of the window so the 3D view keeps some room</summary>
+    private float PanelW(float displayW)
+    {
+        float w = _settings.PanelWidth > 0 ? _settings.PanelWidth : PanelWidth * Theme.Scale;
+        return Math.Clamp(w, MathF.Min(260, displayW * 0.5f), MathF.Max(260, displayW * 0.8f));
+    }
+
+    /// <summary>The panel's right edge: drag it to make the panel wider or narrower (double-click: default width)</summary>
+    private void DrawPanelSplitter(float panelW)
+    {
+        var io = ImGui.GetIO();
+        const float grab = 8;
+        ImGui.SetNextWindowPos(new Vector2(panelW - grab / 2, 0), ImGuiCond.Always);
+        ImGui.SetNextWindowSize(new Vector2(grab, io.DisplaySize.Y), ImGuiCond.Always);
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, Vector2.Zero);
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowMinSize, new Vector2(1, 1));
+        ImGui.Begin("##splitter", ImGuiWindowFlags.NoDecoration | ImGuiWindowFlags.NoBackground | ImGuiWindowFlags.NoMove
+                                  | ImGuiWindowFlags.NoSavedSettings | ImGuiWindowFlags.NoFocusOnAppearing);
+        ImGui.InvisibleButton("##split", new Vector2(grab, io.DisplaySize.Y));
+        bool hot = ImGui.IsItemHovered() || ImGui.IsItemActive();
+        if (hot) ImGui.SetMouseCursor(ImGuiMouseCursor.ResizeEW);
+        if (ImGui.IsItemActive() && io.MouseDelta.X != 0) _settings.PanelWidth = PanelW(io.DisplaySize.X) + io.MouseDelta.X;
+        if (ImGui.IsItemDeactivated()) _settings.Save();
+        if (ImGui.IsItemHovered() && ImGui.IsMouseDoubleClicked(ImGuiMouseButton.Left)) { _settings.PanelWidth = 0; _settings.Save(); }
+        if (hot)
+        {
+            ImGui.SetTooltip(Loc.T("Drag to resize the panel (double-click: default width)"));
+            ImGui.GetForegroundDrawList().AddLine(new Vector2(panelW, 0), new Vector2(panelW, io.DisplaySize.Y), ImGui.GetColorU32(Theme.Accent), 2);
+        }
+        ImGui.End();
+        ImGui.PopStyleVar(2);
+    }
+
+    /// <summary>Look tab: the interface size (text and controls) and the panel width</summary>
+    private void DrawInterfaceSize()
+    {
+        ImGui.SeparatorText(Loc.T("Interface"));
+        float pct = Theme.Scale * 100;
+        Theme.Row(Loc.T("Text size"), LabelW);
+        if (ImGui.SliderFloat("##uiscale", ref pct, 75, 300, "%.0f%%")) Theme.SetScale(pct / 100);
+        if (ImGui.IsItemDeactivatedAfterEdit()) { _settings.UiScale = Theme.Scale; _settings.Save(); }
+        float bw = (ImGui.GetContentRegionAvail().X - ImGui.GetStyle().ItemSpacing.X * 4) / 5;
+        foreach (var v in new[] { 100, 125, 150, 200 })
+        {
+            if (Theme.Chip($"{v}%##uis{v}", _settings.UiScale > 0 && MathF.Abs(_settings.UiScale * 100 - v) < 1, new Vector2(bw, 0)))
+            { Theme.SetScale(v / 100f); _settings.UiScale = Theme.Scale; _settings.Save(); }
+            ImGui.SameLine();
+        }
+        // Automatic: Windows' display scaling (4K screens are usually at 150-200 %)
+        if (Theme.Chip(Loc.T("Auto") + "##uisauto", _settings.UiScale <= 0, new Vector2(-1, 0)))
+        { _settings.UiScale = 0; Theme.SetScale(Dpi.SystemScale); _settings.Save(); }
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip(Loc.F("Follows Windows' display scaling ({0:0}%)", Dpi.SystemScale * 100));
+        if (MathF.Abs(Theme.Scale - Theme.BuiltScale) > 0.01f)
+            ImGui.TextColored(Theme.Warn, Loc.T("Text is sharp at this size after restarting the program"));
+        ImGui.TextDisabled(Loc.T("Panel width: drag the panel's right edge"));
+        if (_settings.PanelWidth > 0 && ImGui.Button(Loc.T("Default panel width") + "##pwreset", new Vector2(-1, 0))) { _settings.PanelWidth = 0; _settings.Save(); }
+    }
+
     /// <summary>--uishot: open this tab (char, motion, look, tools)</summary>
     public string? ForceTab { get; set; }
     private ImGuiTabItemFlags TabFlags(string id) => (ForceTab == id || _pendingTab == id) ? ImGuiTabItemFlags.SetSelected : ImGuiTabItemFlags.None;
@@ -429,7 +489,7 @@ public sealed partial class ViewerApp : IDisposable
     public void DrawUi()
     {
         var io = ImGui.GetIO();
-        float panelW = MathF.Min(PanelWidth, io.DisplaySize.X * 0.5f);
+        float panelW = PanelW(io.DisplaySize.X);
         Camera.ShiftX = io.DisplaySize.X > 0 ? panelW / io.DisplaySize.X : 0;   // center the character in the free area
 
         ImGui.SetNextWindowPos(Vector2.Zero, ImGuiCond.Always);
@@ -477,6 +537,7 @@ public sealed partial class ViewerApp : IDisposable
         }
         ImGui.End();
 
+        DrawPanelSplitter(panelW);
         DrawViewportOverlay(panelW);
         UpdateErase();
         if (!EditorMode) Updater.DrawPrompt(_settings);
@@ -489,7 +550,7 @@ public sealed partial class ViewerApp : IDisposable
         if (_previousCrash is not { } lines) return;
         var io = ImGui.GetIO();
         ImGui.SetNextWindowPos(io.DisplaySize * 0.5f, ImGuiCond.Appearing, new Vector2(0.5f, 0.5f));
-        ImGui.SetNextWindowSize(new Vector2(MathF.Min(640, io.DisplaySize.X - 40), MathF.Min(440, io.DisplaySize.Y - 40)), ImGuiCond.Appearing);
+        ImGui.SetNextWindowSize(new Vector2(MathF.Min(640 * Theme.Scale, io.DisplaySize.X - 40), MathF.Min(440 * Theme.Scale, io.DisplaySize.Y - 40)), ImGuiCond.Appearing);
         bool open = true;
         if (ImGui.Begin(Loc.T("The viewer closed unexpectedly") + "##crash", ref open, ImGuiWindowFlags.NoCollapse | ImGuiWindowFlags.NoSavedSettings))
         {
@@ -519,8 +580,8 @@ public sealed partial class ViewerApp : IDisposable
         if (!open) _previousCrash = null;
     }
 
-    private const float EditorCardHeight = 46;
-    private const float PetCardHeight = 80;
+    private static float EditorCardHeight => 46 * Theme.Scale;
+    private static float PetCardHeight => 80 * Theme.Scale;
 
     private void DrawEditorCard()
     {
@@ -544,12 +605,12 @@ public sealed partial class ViewerApp : IDisposable
         ImGui.PushFont(Theme.Title);
         var title = Loc.T("Mod Editor");
         var tSize = ImGui.CalcTextSize(title);
-        dl.AddText(pos + new Vector2(18, (size.Y - tSize.Y) * 0.5f), ImGui.GetColorU32(text), title);
+        dl.AddText(pos + new Vector2(18 * Theme.Scale, (size.Y - tSize.Y) * 0.5f), ImGui.GetColorU32(text), title);
         ImGui.PopFont();
 
         var sub = Loc.T("Import / Fusion / Export");
         var sSize = ImGui.CalcTextSize(sub);
-        dl.AddText(pos + new Vector2(size.X - sSize.X - 16, (size.Y - sSize.Y) * 0.5f), ImGui.GetColorU32(text with { W = text.W * 0.85f }), sub);
+        dl.AddText(pos + new Vector2(size.X - sSize.X - 16 * Theme.Scale, (size.Y - sSize.Y) * 0.5f), ImGui.GetColorU32(text with { W = text.W * 0.85f }), sub);
 
         if (clicked) LaunchEditor();
     }
@@ -573,15 +634,22 @@ public sealed partial class ViewerApp : IDisposable
 
         var text = new Vector4(1, 1, 1, enabled ? 1f : 0.45f);
         ImGui.PushFont(Theme.Title);
-        dl.AddText(pos + new Vector2(20, 13), ImGui.GetColorU32(text), Loc.T("Desktop pet"));
-        ImGui.PopFont();
+        // Title and line under it, sized from the text (so they keep apart at any interface size)
+        float k = Theme.Scale;
+        var titleSize = ImGui.CalcTextSize(Loc.T("Desktop pet"));
         string sub = Loc.F("Put {0} on your desktop", Loc.Fighter(_settings.LastCharacter));
-        dl.AddText(pos + new Vector2(20, 47), ImGui.GetColorU32(text with { W = text.W * 0.8f }), sub);
+        ImGui.PopFont();
+        var subSize = ImGui.CalcTextSize(sub);
+        float top = (size.Y - titleSize.Y - subSize.Y - 4 * k) * 0.5f;
+        ImGui.PushFont(Theme.Title);
+        dl.AddText(pos + new Vector2(20 * k, top), ImGui.GetColorU32(text), Loc.T("Desktop pet"));
+        ImGui.PopFont();
+        dl.AddText(pos + new Vector2(20 * k, top + titleSize.Y + 4 * k), ImGui.GetColorU32(text with { W = text.W * 0.8f }), sub);
 
         // Play badge on the right
-        var c = pos + new Vector2(size.X - 42, size.Y / 2);
-        dl.AddCircleFilled(c, 24, ImGui.GetColorU32(new Vector4(1, 1, 1, enabled ? 0.95f : 0.3f)), 32);
-        dl.AddTriangleFilled(c + new Vector2(-7, -11), c + new Vector2(-7, 11), c + new Vector2(12, 0), ImGui.GetColorU32(bg));
+        var c = pos + new Vector2(size.X - 42 * k, size.Y / 2);
+        dl.AddCircleFilled(c, 24 * k, ImGui.GetColorU32(new Vector4(1, 1, 1, enabled ? 0.95f : 0.3f)), 32);
+        dl.AddTriangleFilled(c + new Vector2(-7, -11) * k, c + new Vector2(-7, 11) * k, c + new Vector2(12, 0) * k, ImGui.GetColorU32(bg));
 
         if (clicked) LaunchPet();
     }
@@ -609,7 +677,7 @@ public sealed partial class ViewerApp : IDisposable
         string[] langs = ["auto", "zh", "en"];
         string[] langNames = [Loc.T("Auto"), "中文", "English"];
         int li = Math.Max(0, Array.IndexOf(langs, _settings.Language));
-        float comboW = 108;
+        float comboW = 108 * Theme.Scale;
         ImGui.SameLine(ImGui.GetContentRegionMax().X - comboW);
         ImGui.SetNextItemWidth(comboW);
         if (ImGui.BeginCombo("##lang", langNames[li]))
@@ -1343,6 +1411,7 @@ public sealed partial class ViewerApp : IDisposable
 
     private void DrawLook()
     {
+        DrawInterfaceSize();
         ImGui.SeparatorText(Loc.T("Lighting"));
         float ly = _settings.LightYaw, lp = _settings.LightPitch, amb = _settings.AmbientIntensity, ex = _settings.Exposure;
         Theme.Row(Loc.T("Light direction"), LabelW);

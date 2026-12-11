@@ -58,6 +58,8 @@ SF6 Mod Viewer v$Version  -  https://github.com/maxhorng/sf6-mod-viewer
    "Run anyway" (the program is not code-signed; full source code is public on GitHub).
 
 Mouse: left drag = orbit, right drag = pan, wheel = zoom, F5 = reload.
+Interface size: drag the left panel's right edge to widen it. View tab >
+Interface sets the text size (default: follows Windows' display scaling, for 4K).
 Desktop pet: the big blue button at the bottom left. Right-click the pet for
 its menu. "Side-scrolling mode" there: A/D walk left/right, W jump, S crouch,
 click anywhere else to attack. "Choose a motion / pose..." in the menu
@@ -101,6 +103,8 @@ source code: https://github.com/maxhorng/sf6-mod-viewer
    出現這個訊息是因為程式沒有數位簽章，完整原始碼皆公開於 GitHub。
 
 滑鼠：左鍵拖曳旋轉、右鍵拖曳平移、滾輪縮放、F5 重新載入。
+介面大小：拖曳左邊面板的右邊緣可以拉寬；「畫面」分頁的「介面」區可以調整文字大小
+（預設跟隨 Windows 的顯示縮放比例，4K 螢幕也適用）。
 桌寵模式：左下角的藍色大按鈕。在桌寵身上按右鍵可以打開選單，
 選單裡的「橫向移動模式」：A／D 左右走、W 跳、S 蹲，點其他地方攻擊。
 選單裡的「選擇動作／姿勢…」列出所有動作：可以重複播放，或停在一格當成固定姿勢。

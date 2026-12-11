@@ -791,10 +791,13 @@ public static class PetHost
         builder.AddText("其他角色的招式…（自己）（這個角色沒有可用的招式）超必殺技挑釁勝利姿勢點一下招式就會做一次搜尋招式名稱完成");
         builder.AddText(string.Concat(Ui.Loc.FighterIds.Select(Ui.Loc.Fighter)));
         builder.BuildRanges(out ImVector ranges);   // kept alive: the atlas is built after this returns
-        io.Fonts.AddFontFromFileTTF(font, 18f, null, ranges.Data);
+        // The viewer's interface size (Windows' display scaling by default: 150-200 % on 4K screens)
+        float ui = Math.Clamp(Ui.ViewerSettings.Load().EffectiveUiScale, 0.75f, 3f);
+        io.Fonts.AddFontFromFileTTF(font, MathF.Round(18f * ui), null, ranges.Data);
         _cjk = true;
         ImGui.GetStyle().WindowRounding = 6;
         ImGui.GetStyle().PopupRounding = 6;
+        if (ui != 1f) ImGui.GetStyle().ScaleAllSizes(ui);
     }
 
     // ------------------------------------------------------------------ Win32

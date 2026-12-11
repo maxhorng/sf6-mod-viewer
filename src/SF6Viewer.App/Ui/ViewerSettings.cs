@@ -39,6 +39,14 @@ public sealed class ViewerSettings
     public float? PetLightRelYaw { get; set; }
     /// <summary>Look for a newer release on GitHub at startup (see Updater)</summary>
     public bool CheckUpdates { get; set; } = true;
+    /// <summary>Interface (text and controls) size, 1 = normal; 0 = automatic (Windows' display scaling, e.g. 150-200 %
+    /// on 4K screens). Text is sharp at this size after a restart.</summary>
+    public float UiScale { get; set; }
+    /// <summary>The size in use: the chosen one, or Windows' display scaling</summary>
+    [System.Text.Json.Serialization.JsonIgnore]
+    public float EffectiveUiScale => UiScale > 0 ? UiScale : Dpi.SystemScale;
+    /// <summary>Width of the left panel in pixels (dragged at its right edge); 0 = the default for the interface size</summary>
+    public float PanelWidth { get; set; }
     /// <summary>"Skip this version": no reminder for this release tag</summary>
     public string SkippedVersion { get; set; } = "";
 

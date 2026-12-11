@@ -29,6 +29,7 @@ if (AppContext.GetData("NATIVE_DLL_SEARCH_DIRECTORIES") is string nativeSearchDi
         return list;
     });
 }
+SF6Viewer.App.Ui.Dpi.Init();
 // Single-file builds can't find the GLFW backends by reflection: register them explicitly
 Silk.NET.Windowing.Glfw.GlfwWindowing.RegisterPlatform();
 Silk.NET.Input.Glfw.GlfwInput.RegisterPlatform();
@@ -343,7 +344,7 @@ SF6Viewer.App.Ui.CrashGuard.MarkerEnabled = (!snapshotMode && !uiShot && !editor
 var options = WindowOptions.Default with
 {
     IsVisible = !snapshotMode && !uiShot,
-    Size = new Vector2D<int>(1600, 900),
+    Size = WindowSize(!snapshotMode && !uiShot),
     Title = editorMode ? "SF6 Mod Editor" : "SF6 Mod & Costume Viewer",
     API = new GraphicsAPI(ContextAPI.OpenGL, ContextProfile.Core, ContextFlags.ForwardCompatible, new APIVersion(3, 3)),
     Samples = 4,
@@ -363,7 +364,7 @@ window.Load += () =>
     input = window.CreateInput();
     var uiSettings = SF6Viewer.App.Ui.ViewerSettings.Load();
     SF6Viewer.App.Ui.Loc.Set(uiShot && cli.Length > 2 ? cli[2] : uiSettings.Language);
-    imgui = new ImGuiController(gl, window, input, () => SF6Viewer.App.Ui.Theme.Setup(uiSettings.GameRoot));
+    imgui = new ImGuiController(gl, window, input, () => SF6Viewer.App.Ui.Theme.Setup(uiSettings.GameRoot, uiSettings.EffectiveUiScale));
     app = new ViewerApp(gl, editorStart, editorMode: editorMode || (uiShot && cli.Length > 3 && cli[3] is "mod" or "fusion"));
     if (uiShot) app.ForceTab = cli.Length > 3 ? cli[3] : "char";
     if (uiShot && Environment.GetEnvironmentVariable("SF6_UI_ERASE") is not null) app.StartEraseModeForTest();
@@ -464,3 +465,17 @@ window.Closing += () =>
 };
 
 window.Run();
+
+// The window at the screen's scaling (a 4K screen at 150 % gets 2400 x 1350), at most 90 % of the screen; tests: 1600 x 900
+static Vector2D<int> WindowSize(bool onScreen)
+{
+    if (Environment.GetEnvironmentVariable("SF6_UI_SIZE") is { } us && us.Split('x') is [var a, var b] && int.TryParse(a, out int tw) && int.TryParse(b, out int th))
+        return new(tw, th);   // tests: a 4K window
+    if (!onScreen) return new(1600, 900);
+    var st = SF6Viewer.App.Ui.ViewerSettings.Load();
+    float s = st.EffectiveUiScale;
+    var (sw, sh) = SF6Viewer.App.Ui.Dpi.ScreenSize();
+    int w = (int)(1600 * s), h = (int)(900 * s);
+    if (sw > 0 && sh > 0) { w = Math.Min(w, (int)(sw * 0.9f)); h = Math.Min(h, (int)(sh * 0.9f)); }
+    return new(Math.Max(w, 800), Math.Max(h, 500));
+}
