@@ -727,7 +727,12 @@ public static class RecolorExporter
             ini.AppendLine($"name={r.ModName}");
             ini.AppendLine("version=1.0");
             ini.AppendLine($"category=!Characters");
-            ini.AppendLine($"description={(r.Description.Length > 0 ? r.Description : "Recolor made with SF6 Mod Viewer")}".ReplaceLineEndings(" "));
+            // Every export credits the tool it was made with
+            const string credit = "Made with SF6 Mod Viewer / Editor";
+            string desc = r.Description.Length == 0 ? credit
+                : r.Description.Contains("SF6 Mod Viewer", StringComparison.OrdinalIgnoreCase) ? r.Description
+                : $"{r.Description} ({credit})";
+            ini.AppendLine($"description={desc}".ReplaceLineEndings(" "));
             ini.AppendLine($"Author = {r.Author}");
             if (shot.Length > 0) ini.AppendLine($"screenshot={shot}");
             File.WriteAllText(Path.Combine(modDir, "modinfo.ini"), ini.ToString());

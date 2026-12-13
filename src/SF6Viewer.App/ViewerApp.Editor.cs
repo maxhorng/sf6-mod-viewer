@@ -223,9 +223,10 @@ public sealed partial class ViewerApp
         ImGui.Spacing();
         bool can = (n > 0 || skinOn || _exportSlot >= 0 || HasActiveFusion) && _fusionSlotLockError is null && _modName.Trim().Length > 0 && _source == Source.Costume && _loading is null && !FusionBusy;
         ImGui.BeginDisabled(!can);
-        if (Theme.PrimaryButton(Loc.T("Export mod") + "##export", new Vector2(-1, 38))) _shotPending = true;   // screenshot next frame, then export
+        if (Theme.PrimaryButton(Loc.T("Export mod") + "##export", new Vector2(-1, 38))) { _exportAgreed = false; ImGui.OpenPopup("##exportnotice"); }
         ImGui.EndDisabled();
         ImGui.EndDisabled();
+        DrawExportNotice();
         if (n == 0 && !skinOn && _exportSlot < 0 && !HasActiveFusion) ImGui.TextDisabled(Loc.T("Edit materials or fuse an outfit first (Outfit Fusion / Edit tab)"));
 
         // Progress and result
@@ -252,6 +253,37 @@ public sealed partial class ViewerApp
             ImGui.TextColored(Theme.TextDim, Loc.T("To install: drag the .zip into Fluffy Mod Manager (or copy the folder into Fluffy's Games/SF6/Mods), then turn it on. With an outfit mod, put the recolor above it."));
             ImGui.PopTextWrapPos();
         }
+    }
+
+    private bool _exportAgreed;
+
+    /// <summary>Shown before every export: permission from the original mod's author, and crediting this tool</summary>
+    private void DrawExportNotice()
+    {
+        var vp = ImGui.GetMainViewport();
+        ImGui.SetNextWindowPos(vp.GetCenter(), ImGuiCond.Appearing, new Vector2(0.5f, 0.5f));
+        ImGui.SetNextWindowSize(new Vector2(MathF.Min(vp.Size.X - 40, 34 * ImGui.GetFontSize()), 0), ImGuiCond.Appearing);
+        bool open = true;
+        if (!ImGui.BeginPopupModal(Loc.T("Before you export") + "##exportnotice", ref open, ImGuiWindowFlags.NoSavedSettings)) return;
+        ImGui.PushTextWrapPos(0);
+        ImGui.TextColored(Theme.Warn, Loc.T("If this mod is not yours, ask its original author for permission before you publish it online."));
+        ImGui.Spacing();
+        ImGui.TextUnformatted(Loc.T("Mods exported with this viewer must state that they were made with SF6 Mod Viewer / Editor (for example in the mod page's description). The exported modinfo.ini already says so."));
+        ImGui.PopTextWrapPos();
+        ImGui.Spacing();
+        ImGui.Checkbox(Loc.T("I understand and agree") + "##exportagree", ref _exportAgreed);
+        ImGui.Spacing();
+        float w = ImGui.GetContentRegionAvail().X * 0.5f - 4;
+        ImGui.BeginDisabled(!_exportAgreed);
+        if (Theme.PrimaryButton(Loc.T("Export mod") + "##exportok", new Vector2(w, 32)))
+        {
+            _shotPending = true;   // screenshot next frame, then export
+            ImGui.CloseCurrentPopup();
+        }
+        ImGui.EndDisabled();
+        ImGui.SameLine();
+        if (ImGui.Button(Loc.T("Cancel") + "##exportcancel", new Vector2(-1, 32))) ImGui.CloseCurrentPopup();
+        ImGui.EndPopup();
     }
 
     /// <summary>Called at the start of RenderScene: the screenshot for the mod page, then the export itself</summary>

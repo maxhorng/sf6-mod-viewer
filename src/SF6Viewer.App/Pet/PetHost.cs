@@ -19,6 +19,11 @@ public sealed class PetSettings
     public int View { get; set; } = 2;          // 0 profile, 1 three-quarter, 2 as in the game
     public bool Flip { get; set; }
     public bool AutoActions { get; set; } = true;
+    /// <summary>Playback speed of the motions (1 = as in the game)</summary>
+    public float Speed { get; set; } = 1f;
+    /// <summary>Random actions: rest after one, in seconds (picked between the two)</summary>
+    public float PauseMin { get; set; } = 8f;
+    public float PauseMax { get; set; } = 22f;
     /// <summary>Reacts to the desktop: a click anywhere else = attack, W/D held = walk forward, S/A held = walk back</summary>
     public bool DesktopInput { get; set; } = true;
     /// <summary>Side-scrolling mode: A/D walk across the screen, W jumps, S crouches; clicks attack to match</summary>
@@ -244,6 +249,7 @@ public static class PetHost
             if (pet is null && app.HasModel && app.Vfs is not null)
             {
                 pet = new PetAnimator(app.Vfs, app.Character) { AutoActions = ps.AutoActions && testOut is null };
+                ApplyPlayback(pet, ps);
                 app.Pet = pet;
             }
             double now = clock.Elapsed.TotalSeconds;
@@ -512,6 +518,7 @@ public static class PetHost
                 _poseList = li >= 0 ? li : 0;
             }
             if (pet.Pose is not null && ImGui.MenuItem(L("取消固定姿勢", "Stop posing"))) ClearPose(pet, ps, save);
+            if (ImGui.MenuItem(L("停止動作", "Stop the move"), null, false, pet.IsBusy)) pet.Stop();
             if (ImGui.MenuItem(L("其他角色的招式…", "Other fighters' moves..."), null, false, !pet.IsLoading))
             {
                 _guestWindow = true;
@@ -520,6 +527,16 @@ public static class PetHost
             if (pet.IsLoading) ImGui.TextDisabled(L("（動作載入中…）", "(loading motions...)"));
             ImGui.Separator();
             if (ImGui.MenuItem(L("自己隨機做動作", "Act on its own"), null, pet.AutoActions)) { pet.AutoActions = !pet.AutoActions; save(); }
+            if (ImGui.BeginMenu(L("隨機動作的停頓", "Rest between random actions")))
+            {
+                DrawPauseSettings(pet, ps, save);
+                ImGui.EndMenu();
+            }
+            if (ImGui.BeginMenu(L("播放速度", "Playback speed")))
+            {
+                DrawSpeed(pet, ps, save, 220);
+                ImGui.EndMenu();
+            }
             if (ImGui.MenuItem(L("回應桌面點擊和按鍵", "React to desktop clicks and keys"), null, ps.DesktopInput)) { ps.DesktopInput = !ps.DesktopInput; save(); }
             // Programs running as administrator (many games and their anti-cheat) hide their input from normal-rights
             // programs, so the pet only reacts inside them when it runs as administrator too
@@ -594,15 +611,13 @@ public static class PetHost
     private static void DrawGuestWindow(ViewerApp app, PetAnimator pet, PetSettings ps, Action save)
     {
         var io = ImGui.GetIO();
-        float h = MathF.Min(io.DisplaySize.Y, MathF.Max(240, io.DisplaySize.Y * 0.5f));
-        ImGui.SetNextWindowPos(new Vector2(0, io.DisplaySize.Y - h), ImGuiCond.Always);
-        ImGui.SetNextWindowSize(new Vector2(io.DisplaySize.X, h), ImGuiCond.Always);
-        ImGui.SetNextWindowBgAlpha(0.88f);
+        PlaceToolWindow(io);
         bool open = true;
         bool visible = ImGui.Begin(L("其他角色的招式", "Other fighters' moves") + "##guest", ref open,
-            ImGuiWindowFlags.NoResize | ImGuiWindowFlags.NoMove | ImGuiWindowFlags.NoCollapse | ImGuiWindowFlags.NoSavedSettings);
+            ImGuiWindowFlags.NoCollapse | ImGuiWindowFlags.NoSavedSettings);
         _guestWindow = open;
         if (!visible) { ImGui.End(); return; }
+        KeepInside(io);
 
         var ids = Ui.Loc.FighterIds;
         if (_guestFighter <= 0 || !ids.Contains(_guestFighter)) _guestFighter = ids.FirstOrDefault(i => i != app.Character);
@@ -615,6 +630,7 @@ public static class PetHost
         }
         ImGui.SetNextItemWidth(-1);
         ImGui.InputTextWithHint("##gfilter", L("搜尋招式名稱", "Search"), ref _guestFilter, 64);
+        DrawPlaybackRow(pet, ps, save);
 
         float buttons = ImGui.GetFrameHeightWithSpacing();
         ImGui.BeginChild("##gmoves", new Vector2(0, -buttons), ImGuiChildFlags.Border, ImGuiWindowFlags.None);
@@ -649,11 +665,97 @@ public static class PetHost
 
         if (ImGui.Button(L("完成", "Done"))) _guestWindow = false;
         ImGui.SameLine();
-        ImGui.TextDisabled(L("點一下招式就會做一次", "Click a move to play it once"));
+        ImGui.TextDisabled(L("點一下招式就會做一次，拖曳標題列可以移動視窗", "Click a move to play it once; drag the title bar to move this window"));
         ImGui.End();
     }
     private static int _poseList;
     private static string _poseFilter = "";
+
+    /// <summary>The motion windows start over the lower half of the frame; after that they can be dragged and resized</summary>
+    private static void PlaceToolWindow(ImGuiIOPtr io)
+    {
+        float h = MathF.Min(io.DisplaySize.Y, MathF.Max(240, io.DisplaySize.Y * 0.5f));
+        ImGui.SetNextWindowPos(new Vector2(0, io.DisplaySize.Y - h), ImGuiCond.FirstUseEver);
+        ImGui.SetNextWindowSize(new Vector2(io.DisplaySize.X, h), ImGuiCond.FirstUseEver);
+        float minW = MathF.Min(io.DisplaySize.X, 220 * ImGui.GetFontSize() / 18f), minH = MathF.Min(io.DisplaySize.Y, 160 * ImGui.GetFontSize() / 18f);
+        ImGui.SetNextWindowSizeConstraints(new Vector2(minW, minH), Vector2.Max(io.DisplaySize, new Vector2(minW, minH)));
+        ImGui.SetNextWindowBgAlpha(0.88f);
+    }
+
+    /// <summary>Keeps the title bar inside the frame, so a dragged window can always be grabbed again</summary>
+    private static void KeepInside(ImGuiIOPtr io)
+    {
+        var pos = ImGui.GetWindowPos();
+        var size = ImGui.GetWindowSize();
+        float grab = MathF.Min(size.X, 60);
+        var fixedPos = new Vector2(
+            Math.Clamp(pos.X, grab - size.X, MathF.Max(0, io.DisplaySize.X - grab)),
+            Math.Clamp(pos.Y, 0, MathF.Max(0, io.DisplaySize.Y - ImGui.GetFrameHeight())));
+        if (fixedPos != pos) ImGui.SetWindowPos(fixedPos);
+    }
+
+    private static void ApplyPlayback(PetAnimator pet, PetSettings ps)
+    {
+        ps.Speed = Math.Clamp(ps.Speed, 0.1f, 3f);
+        ps.PauseMin = Math.Max(0, ps.PauseMin);
+        ps.PauseMax = Math.Max(ps.PauseMin, ps.PauseMax);
+        pet.Speed = ps.Speed;
+        pet.PauseMin = ps.PauseMin;
+        pet.PauseMax = ps.PauseMax;
+    }
+
+    /// <summary>Stop button and playback speed, at the top of the motion windows</summary>
+    private static void DrawPlaybackRow(PetAnimator pet, PetSettings ps, Action save)
+    {
+        if (ImGui.Button(L("停止", "Stop")))
+        {
+            if (pet.Pose is not null) ClearPose(pet, ps, save);
+            pet.Stop();
+        }
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip(L("停止目前的動作，回到站姿", "Stop the move playing and go back to the stance"));
+        ImGui.SameLine();
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextUnformatted(L("速度", "Speed"));
+        ImGui.SameLine();
+        DrawSpeed(pet, ps, save, -1);
+    }
+
+    private static void DrawSpeed(PetAnimator pet, PetSettings ps, Action save, float width)
+    {
+        float s = ps.Speed;
+        ImGui.SetNextItemWidth(width > 0 ? width * ImGui.GetFontSize() / 18f : width);
+        if (ImGui.SliderFloat("##speed", ref s, 0.1f, 3f, "%.2fx", ImGuiSliderFlags.AlwaysClamp)) { ps.Speed = s; ApplyPlayback(pet, ps); }
+        if (ImGui.IsItemDeactivatedAfterEdit()) save();
+        if (ImGui.IsItemHovered()) ImGui.SetTooltip(L("Ctrl+點一下可以直接輸入；1x 是遊戲原速", "Ctrl+click to type a value; 1x is the game's speed"));
+        if (width > 0)
+        {
+            foreach (float v in new[] { 0.25f, 0.5f, 1f, 1.5f, 2f })
+            {
+                if (v != 0.25f) ImGui.SameLine();
+                if (ImGui.SmallButton($"{v:0.##}x")) { ps.Speed = v; ApplyPlayback(pet, ps); save(); }
+            }
+        }
+    }
+
+    /// <summary>Rest after a random action before the next one: a random time between the shortest and the longest</summary>
+    private static void DrawPauseSettings(PetAnimator pet, PetSettings ps, Action save)
+    {
+        float k = ImGui.GetFontSize() / 18f;
+        float mn = ps.PauseMin, mx = ps.PauseMax;
+        ImGui.SetNextItemWidth(220 * k);
+        if (ImGui.DragFloat(L("最短##pmin", "Shortest##pmin"), ref mn, 0.1f, 0f, 600f, L("%.1f 秒", "%.1f s"), ImGuiSliderFlags.AlwaysClamp))
+        { ps.PauseMin = mn; if (ps.PauseMax < mn) ps.PauseMax = mn; ApplyPlayback(pet, ps); }
+        if (ImGui.IsItemDeactivatedAfterEdit()) save();
+        ImGui.SetNextItemWidth(220 * k);
+        if (ImGui.DragFloat(L("最長##pmax", "Longest##pmax"), ref mx, 0.1f, 0f, 600f, L("%.1f 秒", "%.1f s"), ImGuiSliderFlags.AlwaysClamp))
+        { ps.PauseMax = mx; if (ps.PauseMin > mx) ps.PauseMin = mx; ApplyPlayback(pet, ps); }
+        if (ImGui.IsItemDeactivatedAfterEdit()) save();
+        ImGui.TextDisabled(L("拖曳或 Ctrl+點一下輸入，最小 0 秒", "Drag, or Ctrl+click to type; 0 s at least"));
+        (string zh, string en, float a, float b)[] presets =
+            [("不停頓", "No rest", 0, 0), ("短（1～3 秒）", "Short (1-3 s)", 1, 3), ("預設（8～22 秒）", "Default (8-22 s)", 8, 22), ("長（30～60 秒）", "Long (30-60 s)", 30, 60)];
+        foreach (var (zh, en, a, b) in presets)
+            if (ImGui.MenuItem(L(zh, en), null, ps.PauseMin == a && ps.PauseMax == b)) { ps.PauseMin = a; ps.PauseMax = b; ApplyPlayback(pet, ps); save(); }
+    }
 
     private static void ClearPose(PetAnimator pet, PetSettings ps, Action save)
     {
@@ -670,15 +772,13 @@ public static class PetHost
     private static void DrawPoseWindow(PetAnimator pet, PetSettings ps, Action save)
     {
         var io = ImGui.GetIO();
-        float h = MathF.Min(io.DisplaySize.Y, MathF.Max(240, io.DisplaySize.Y * 0.5f));
-        ImGui.SetNextWindowPos(new Vector2(0, io.DisplaySize.Y - h), ImGuiCond.Always);
-        ImGui.SetNextWindowSize(new Vector2(io.DisplaySize.X, h), ImGuiCond.Always);
-        ImGui.SetNextWindowBgAlpha(0.88f);
+        PlaceToolWindow(io);
         bool open = true;
         bool visible = ImGui.Begin(L("動作／姿勢", "Motion / pose") + "##pose", ref open,
-            ImGuiWindowFlags.NoResize | ImGuiWindowFlags.NoMove | ImGuiWindowFlags.NoCollapse | ImGuiWindowFlags.NoSavedSettings);
+            ImGuiWindowFlags.NoCollapse | ImGuiWindowFlags.NoSavedSettings);
         _poseWindow = open;
         if (!visible) { ImGui.End(); return; }
+        KeepInside(io);
 
         void Remember()
         {
@@ -704,6 +804,7 @@ public static class PetHost
         ImGui.InputTextWithHint("##filter", L("搜尋動作名稱", "Search"), ref _poseFilter, 64);
 
         bool frozen = pet.PoseFrozen;
+        DrawPlaybackRow(pet, ps, save);
         if (ImGui.RadioButton(L("播放（重複）", "Play (loop)"), !frozen)) { pet.PoseFrozen = false; pet.SetPose(pet.Pose); Remember(); }
         ImGui.SameLine();
         if (ImGui.RadioButton(L("停在一格", "Hold one frame"), frozen)) { pet.PoseFrozen = true; pet.SetPose(pet.Pose); Remember(); }
@@ -790,6 +891,7 @@ public static class PetHost
         builder.AddText(text);
         builder.AddText("其他角色的招式…（自己）（這個角色沒有可用的招式）超必殺技挑釁勝利姿勢點一下招式就會做一次搜尋招式名稱完成");
         builder.AddText(string.Concat(Ui.Loc.FighterIds.Select(Ui.Loc.Fighter)));
+        builder.AddText("停止動作隨機的停頓播放速度目前回到站姿直接輸入是遊戲原最短長秒拖曳或點一下小不停預設～，標題列可以移動視窗");
         builder.BuildRanges(out ImVector ranges);   // kept alive: the atlas is built after this returns
         // The viewer's interface size (Windows' display scaling by default: 150-200 % on 4K screens)
         float ui = Math.Clamp(Ui.ViewerSettings.Load().EffectiveUiScale, 0.75f, 3f);

@@ -52,6 +52,11 @@ public sealed partial class PetAnimator
     private bool _pruned;
 
     public bool AutoActions = true;
+    /// <summary>Playback speed of every motion (1 = as in the game)</summary>
+    public float Speed = 1f;
+    /// <summary>Random actions: seconds of rest after one ends before the next, picked between these two</summary>
+    public float PauseMin = 8f, PauseMax = 22f;
+    private float NextPause() => Math.Max(0, PauseMin + (float)_rng.NextDouble() * Math.Max(0, PauseMax - PauseMin));
     /// <summary>Walking in place: 1 = forward, -1 = backward, 0 = stand. Actions play over it and return to it.</summary>
     public int Walk;
     /// <summary>Held crouch (side-scrolling mode)</summary>
@@ -299,7 +304,17 @@ public sealed partial class PetAnimator
         _frame = frame;
         _kind = kind;
         _curIsAttack = attack;
-        _autoTimer = 8f + (float)_rng.NextDouble() * 14f;
+        _autoTimer = NextPause();
+    }
+
+    /// <summary>Stops the action playing (and the rest of its pieces): back to the stance at once</summary>
+    public void Stop()
+    {
+        _pending = null;
+        _queue.Clear();
+        var (stance, kind) = Stance();
+        if (stance is not null) Start(stance, kind, attack: false, kind == Kind.Freeze ? PoseFrame : 0);
+        else _curIsAttack = false;
     }
 
     /// <summary>
@@ -511,7 +526,8 @@ public sealed partial class PetAnimator
 
         if (_loading.IsCompleted && skeleton.Face != _face) skeleton.Face = _face;
         var clip = _cur!;
-        _frame += dt * clip.FrameRate;
+        float play = dt * Math.Clamp(Speed, 0.05f, 5f);
+        _frame += play * clip.FrameRate;
         float end = Math.Max(clip.FrameCount, 1);
         if (_kind == Kind.Once && _frame >= end && _queue.Count > 0)
         {
@@ -538,7 +554,7 @@ public sealed partial class PetAnimator
         {
             _fade = Math.Min(1, _fade + dt / FadeSeconds);
             // The clip we fade out of holds its last pose (an action) or keeps looping (stance / walk)
-            _prevFrame = _prevLoops ? (_prevFrame + dt * _prev.FrameRate) % Math.Max(_prev.FrameCount, 1) : Math.Min(_prevFrame, _prev.FrameCount);
+            _prevFrame = _prevLoops ? (_prevFrame + play * _prev.FrameRate) % Math.Max(_prev.FrameCount, 1) : Math.Min(_prevFrame, _prev.FrameCount);
             float w = _fade * _fade * (3 - 2 * _fade);
             skeleton.Pose(clip, _frame, true, _prev, _prevFrame, w);
         }

@@ -58,7 +58,7 @@ public sealed partial class ViewerApp : IDisposable
     private TexFile? _tex;
     private FileLocation? _texLocation;
 
-    public bool IsLoading => _loading is not null;
+    public bool IsLoading => _loading is not null || FusionBusy;
     public string Status => _status;
 
     // ------------------------------------------------------------------ desktop pet
@@ -90,8 +90,9 @@ public sealed partial class ViewerApp : IDisposable
         if (mode == "face" && _model.Skeleton is { } sk)
         {
             int hi = -1;
-            for (int i = 0; i < sk.Names.Count; i++) if (sk.Names[i] == "C_Head") { hi = i; break; }
-            if (hi >= 0 && hi < sk.World.Length) { Camera.Target = sk.World[hi].Translation + new Vector3(0, 0.07f, 0); Camera.Distance = 0.45f; Camera.Pitch = 0.05f; }
+            string focus = Environment.GetEnvironmentVariable("SF6_FACE_BONE") ?? "C_Head";   // tests: frame another bone
+            for (int i = 0; i < sk.Names.Count; i++) if (sk.Names[i] == focus) { hi = i; break; }
+            if (hi >= 0 && hi < sk.World.Length) { Camera.Target = sk.World[hi].Translation + new Vector3(0, float.TryParse(Environment.GetEnvironmentVariable("SF6_FACE_DY"), System.Globalization.CultureInfo.InvariantCulture, out float dy) ? dy : 0.07f, 0); Camera.Distance = float.TryParse(Environment.GetEnvironmentVariable("SF6_FACE_DIST"), System.Globalization.CultureInfo.InvariantCulture, out float fd) ? fd : 0.45f; Camera.Pitch = float.TryParse(Environment.GetEnvironmentVariable("SF6_FACE_PITCH"), System.Globalization.CultureInfo.InvariantCulture, out float fp) ? fp : 0.05f; }
         }
         if (mode == "legs") { Camera.Target = new Vector3(cx, _boundsMin.Y + 0.5f, cz); Camera.Distance = 1.0f; }
         if (mode == "torso") { Camera.Target = new Vector3(cx, _boundsMax.Y - 0.45f, cz); Camera.Distance = 1.1f; }
@@ -503,6 +504,9 @@ public sealed partial class ViewerApp : IDisposable
         {
             bool recolorOpen = false;
             bool fusionOpen = false;
+            // A tab asked for while drawing a tab to its right (Fusion -> "Go to Export" opens Mod) is selected next frame:
+            // only clear the request this frame's tabs already saw
+            string? requested = _pendingTab;
             if (EditorMode)
             {
                 // Mod editor window: the workflow tabs first
@@ -524,7 +528,7 @@ public sealed partial class ViewerApp : IDisposable
             if (!recolorOpen && !fusionOpen) _model.Highlight = null;
             if (!recolorOpen) _model.HighlightSlot = -1;
             if (!recolorOpen) _eraseMode = false;
-            _pendingTab = null;
+            if (_pendingTab == requested) _pendingTab = null;
             ImGui.EndTabBar();
         }
         // Standalone Mod Editor + Desktop Pet launcher cards at the bottom of the main viewer panel
