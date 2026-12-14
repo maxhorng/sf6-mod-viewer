@@ -52,6 +52,9 @@ public sealed partial class PetAnimator
     private bool _pruned;
 
     public bool AutoActions = true;
+    /// <summary>Starred moves (<see cref="GuestKey"/> / <see cref="ClipKey"/>): when any are starred, random actions
+    /// are picked only from them</summary>
+    public IReadOnlyList<string> Favorites = [];
     /// <summary>Playback speed of every motion (1 = as in the game)</summary>
     public float Speed = 1f;
     /// <summary>Random actions: seconds of rest after one ends before the next, picked between these two</summary>
@@ -477,6 +480,53 @@ public sealed partial class PetAnimator
         foreach (var n in m.Rest) _queue.Enqueue(n);
     }
 
+    // ------------------------------------------------------------------ starred moves
+
+    /// <summary>Key of a move in the other fighters' moves list (any fighter, this one too)</summary>
+    public static string GuestKey(GuestMove m) => $"g:{m.Character}:{m.Group}:{m.Name}";
+    /// <summary>Key of one of this fighter's clips in the motion list</summary>
+    public string ClipKey(string list, MotionClip c) => $"c:{_character}:{list}:{c.Name}";
+    public bool IsFavorite(string key) => Favorites.Contains(key);
+
+    private string? _lastFavorite;
+
+    /// <summary>Random action from the starred moves. False when nothing is starred (the usual random actions then).</summary>
+    private bool PlayRandomFavorite()
+    {
+        var favs = Favorites.ToList();
+        if (favs.Count == 0) return false;
+        var ready = new List<(string key, Action play)>();
+        bool waiting = false;
+        foreach (var key in favs)
+        {
+            var p = key.Split(':', 4);
+            if (p.Length != 4 || !int.TryParse(p[1], out int ch)) continue;
+            if (p[0] == "g")
+            {
+                var t = GuestMoves(ch);   // starts loading that fighter's moves on first use
+                if (!t.IsCompleted) { waiting = true; continue; }
+                if (t.IsCompletedSuccessfully && t.Result.FirstOrDefault(m => m.Group == p[2] && m.Name == p[3]) is { } gm)
+                    ready.Add((key, () => PlayGuest(gm)));
+            }
+            else if (p[0] == "c" && ch == _character && ClipsIn(p[2]).FirstOrDefault(c => c.Name == p[3]) is { } clip)
+                ready.Add((key, () =>
+                {
+                    Start(clip, Kind.Once, attack: true);
+                    if (_chains.TryGetValue(clip, out var rest)) foreach (var n in rest) _queue.Enqueue(n);
+                }));
+        }
+        if (ready.Count == 0)
+        {
+            if (waiting) { _autoTimer = 0.5f; return true; }   // the starred moves are still loading: try again shortly
+            return false;                                       // none of them exists for this fighter
+        }
+        var pick = ready[_rng.Next(ready.Count)];
+        if (ready.Count > 1 && pick.key == _lastFavorite) pick = ready[_rng.Next(ready.Count)];
+        _lastFavorite = pick.key;
+        pick.play();
+        return true;
+    }
+
     public void Update(float dt, Skeleton skeleton)
     {
         if (skeleton.IsEmpty) return;
@@ -519,8 +569,11 @@ public sealed partial class PetAnimator
             _autoTimer -= dt;
             if (_autoTimer <= 0)
             {
-                double r = _rng.NextDouble();
-                Play(r < 0.4 ? PetAction.Taunt : r < 0.8 ? PetAction.Attack : PetAction.Special);
+                if (!PlayRandomFavorite())
+                {
+                    double r = _rng.NextDouble();
+                    Play(r < 0.4 ? PetAction.Taunt : r < 0.8 ? PetAction.Attack : PetAction.Special);
+                }
             }
         }
 

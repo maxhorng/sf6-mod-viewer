@@ -33,6 +33,8 @@ public sealed class CpuPart
     /// <summary>The game's physics settings for this part (hair / cloth strands, jiggle, collision shapes), if any.</summary>
     public ChainFile? Chain { get; init; }
     public string? ChainPath { get; init; }
+    /// <summary>The game's joint drivers for this part (helper joints moved by the joints they sit at)</summary>
+    public List<SF6Viewer.Formats.Motion.JointDriver> Drivers { get; init; } = [];
     /// <summary>The material file read for this part (null when it had none and materials were borrowed)</summary>
     public string? MdfPath { get; init; }
 }
@@ -422,7 +424,25 @@ public static class ModelLoader
                         if (chain is not null && best > 0) model.Warnings.Add($"{part.Label}: no physics file of its own; using {Path.GetFileName(chainPath)}");
                     }
                 }
-                model.Parts.Add(new CpuPart { Label = part.Label, MeshPath = part.MeshPath, Location = part.Location, Mesh = mesh, Materials = mats, Chain = chain, ChainPath = chainPath, MdfPath = hasMdf ? mdfPath : null });
+                var drivers = new List<SF6Viewer.Formats.Motion.JointDriver>();
+                if (dot > 0)
+                {
+                    // Joint drivers: "<mesh name>_jcs.user.2" one folder up (or next to the mesh) lists the .jcns files
+                    string stem = meshPath[..dot], dir = Path.GetDirectoryName(stem)!.Replace('\\', '/'), name = Path.GetFileName(stem);
+                    string up = Path.GetDirectoryName(dir)!.Replace('\\', '/');
+                    foreach (var cand in new[] { $"{up}/{name}_jcs.user.2", $"{dir}/{name}_jcs.user.2" })
+                    {
+                        if (vfs.ReadFile(cand) is not { } ub) continue;
+                        foreach (var jf in SF6Viewer.Formats.Motion.JointDriverFile.ListedFiles(ub))
+                            try
+                            {
+                                if (vfs.ReadFile("natives/stm/" + jf + ".22") is { } jb) drivers.AddRange(SF6Viewer.Formats.Motion.JointDriverFile.Read(jb));
+                            }
+                            catch (Exception) { }   // not a driver file we can read: the joints just don't get its help
+                        break;
+                    }
+                }
+                model.Parts.Add(new CpuPart { Label = part.Label, MeshPath = part.MeshPath, Location = part.Location, Mesh = mesh, Materials = mats, Chain = chain, ChainPath = chainPath, MdfPath = hasMdf ? mdfPath : null, Drivers = drivers });
                 model.BoundsMin = Vector3.Min(model.BoundsMin, mesh.BoundsMin);
                 model.BoundsMax = Vector3.Max(model.BoundsMax, mesh.BoundsMax);
             }

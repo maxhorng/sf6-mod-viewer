@@ -718,6 +718,88 @@ public sealed partial class Skeleton
 
     public void SetBindPose() => Compose(i => _bindLocal[i]);
 
+    // ------------------------------------------------------------------ joint drivers
+    // The game moves the helper joints (..._HJ: knee caps, elbows, wrists, muscles) from the turn of the joint they sit at
+    // (the part's .jcns files), so the skin keeps its volume when a joint bends; the motions don't animate them.
+
+    private (int target, SF6Viewer.Formats.Motion.DriverOutput output, int axis, (int src, SF6Viewer.Formats.Motion.DriverInput input)[] inputs)[] _drivers = [];
+    private float[] _driverValues = [], _driverRest = [];
+    /// <summary>Tests: SF6_NODRIVERS=1 leaves the helper joints where the motion puts them (as before drivers were read)</summary>
+    private static readonly bool NoDrivers = Environment.GetEnvironmentVariable("SF6_NODRIVERS") is not null;
+    public int DriverCount => _drivers.Length;
+    private static readonly bool DriverLog = Environment.GetEnvironmentVariable("SF6_DRVLOG") is not null;
+    private bool _driverLogged;
+
+    /// <summary>The costume's joint drivers; the ones for bones this skeleton doesn't have are left out.</summary>
+    public void SetDrivers(IEnumerable<SF6Viewer.Formats.Motion.JointDriver> drivers)
+    {
+        var list = new List<(int, SF6Viewer.Formats.Motion.DriverOutput, int, (int, SF6Viewer.Formats.Motion.DriverInput)[])>();
+        var seen = new HashSet<string>();
+        foreach (var d in drivers)
+        {
+            int t = _names.IndexOf(d.Target);
+            if (t < 0) continue;
+            var ins = d.Inputs.Select(i => (_names.IndexOf(i.Source), i)).Where(x => x.Item1 >= 0).ToArray();
+            if (ins.Length == 0) continue;
+            // Parts can list the same driver file: each driver counts once
+            string key = $"{d.Target}|{d.Output}|{d.Axis}|" + string.Join(";", d.Inputs.Select(i => $"{i.Source},{i.Axis},{string.Join(",", i.In)},{string.Join(",", i.Out)}"));
+            if (seen.Add(key)) list.Add((t, d.Output, d.Axis, ins));
+        }
+        _drivers = [.. list];
+        _driverValues = new float[_drivers.Length];
+        // The drivers give the bone's own value (Ryu's trapezius sits 9 cm out at rest), so the change from the value at
+        // rest is what's added to the pose
+        _driverRest = [.. _drivers.Select(d => d.inputs.Sum(x => x.input.Evaluate(0)))];
+    }
+
+    private static Vector3 AxisVector(int axis) => axis switch { 0 => Vector3.UnitX, 1 => Vector3.UnitY, _ => Vector3.UnitZ };
+
+    /// <summary>Turn of <paramref name="q"/> about one axis, in degrees (-180..180): the twist part of the rotation</summary>
+    private static float TwistDegrees(Quaternion q, int axis)
+    {
+        if (q.W < 0) q = -q;
+        var a = AxisVector(axis);
+        float deg = 2 * MathF.Atan2(Vector3.Dot(new Vector3(q.X, q.Y, q.Z), a), q.W) * 180f / MathF.PI;
+        return deg > 180 ? deg - 360 : deg < -180 ? deg + 360 : deg;
+    }
+
+    private void ApplyDrivers((Vector3 s, Quaternion r, Vector3 t)[] locals)
+    {
+        if (_drivers.Length == 0 || NoDrivers) return;
+        // All values first, from the posed joints, then the helper joints are changed
+        for (int k = 0; k < _drivers.Length; k++)
+        {
+            float v = 0;
+            foreach (var (src, input) in _drivers[k].inputs)
+                v += input.Evaluate(TwistDegrees(Quaternion.Inverse(_bindParts[src].r) * locals[src].r, input.Axis));
+            _driverValues[k] = v;
+            if (DriverLog && !_driverLogged)
+                Console.WriteLine($"drv {_names[_drivers[k].target]} {_drivers[k].output} axis{_drivers[k].axis} = {v:0.##}  <- " + string.Join(", ", _drivers[k].inputs.Select(x => $"{_names[x.src]}.{"XYZ"[x.input.Axis]} {TwistDegrees(Quaternion.Inverse(_bindParts[x.src].r) * locals[x.src].r, x.input.Axis):0}")));
+        }
+        _driverLogged |= DriverLog;
+        for (int k = 0; k < _drivers.Length; k++)
+        {
+            var (target, output, axis, _) = _drivers[k];
+            float v = _driverValues[k], v0 = _driverRest[k];
+            if (MathF.Abs(v - v0) < 1e-5f) continue;
+            var (s, r, t) = locals[target];
+            switch (output)
+            {
+                case SF6Viewer.Formats.Motion.DriverOutput.Rotation:
+                    r = Quaternion.Normalize(r * Quaternion.CreateFromAxisAngle(AxisVector(axis), (v - v0) * MathF.PI / 180f));
+                    break;
+                case SF6Viewer.Formats.Motion.DriverOutput.Translation:
+                    t += AxisVector(axis) * ((v - v0) * 0.01f);   // centimeters
+                    break;
+                case SF6Viewer.Formats.Motion.DriverOutput.Scale:
+                    if (v > 0.01f && v0 > 0.01f) s *= Vector3.One + AxisVector(axis) * (v / v0 - 1);
+                    break;
+            }
+            locals[target] = (s, r, t);
+        }
+    }
+    private static readonly string? PrintRot = Environment.GetEnvironmentVariable("SF6_PRINTROT");
+
     /// <param name="inPlace">Keep the character on the spot: drop the root's horizontal movement</param>
     public void Pose(MotionClip clip, float frame, bool inPlace) => Pose(clip, frame, inPlace, null, 0, 1);
 
@@ -737,6 +819,20 @@ public sealed partial class Skeleton
             }
         }
         if (Face is { } rig) ApplyFace(rig, locals, clip, frame, from is not null && weight < 1 ? from : null, fromFrame, weight);
+        ApplyDrivers(locals);
+        if (PrintRot is { } prx)
+            for (int i = 0; i < locals.Length; i++)
+                if (System.Text.RegularExpressions.Regex.IsMatch(_names[i], prx))
+                {
+                    var q = locals[i].r; var b = _bindParts[i].r;
+                    static string E(Quaternion q)
+                    {
+                        // angle about each axis of a pure single-axis part (twist decomposition)
+                        float ax(Vector3 a) { var p = Vector3.Dot(new Vector3(q.X, q.Y, q.Z), a); return 2 * MathF.Atan2(p, q.W) * 180 / MathF.PI; }
+                        return $"x{ax(Vector3.UnitX):0} y{ax(Vector3.UnitY):0} z{ax(Vector3.UnitZ):0}";
+                    }
+                    Console.WriteLine($"rot {_names[i]} f{frame:0}: local {E(q)}  vs bind {E(Quaternion.Inverse(b) * q)}  bind {E(b)}");
+                }
         Compose(i => Matrix4x4.CreateScale(locals[i].s) * Matrix4x4.CreateFromQuaternion(locals[i].r) * Matrix4x4.CreateTranslation(locals[i].t));
     }
 

@@ -397,6 +397,7 @@ public sealed unsafe class ModelRenderer : IDisposable
         var boneMaps = new Dictionary<CpuPart, int[]>();
         foreach (var p in model.Parts.OrderBy(p => p.Label.StartsWith("01") ? 0 : 1)) boneMaps[p] = skeleton.Add(p.Mesh);
         foreach (var p in model.Parts) if (p.Chain is not null) skeleton.Chains.Add(p.Chain);
+        skeleton.SetDrivers(model.Parts.SelectMany(p => p.Drivers));
         skeleton.AttachSimulatedBones();
         Skeleton = skeleton;
         var newParts = model.Parts.Select(p => Build(p, oldVisibility.GetValueOrDefault(p.Label, true), boneMaps[p])).ToList();

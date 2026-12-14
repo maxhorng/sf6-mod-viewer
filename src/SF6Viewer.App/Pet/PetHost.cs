@@ -26,6 +26,8 @@ public sealed class PetSettings
     public float PauseMax { get; set; } = 22f;
     /// <summary>Reacts to the desktop: a click anywhere else = attack, W/D held = walk forward, S/A held = walk back</summary>
     public bool DesktopInput { get; set; } = true;
+    /// <summary>Starred moves (see <see cref="PetAnimator.GuestKey"/>): random actions pick only from these when any are starred</summary>
+    public List<string> Favorites { get; set; } = [];
     /// <summary>Side-scrolling mode: A/D walk across the screen, W jumps, S crouches; clicks attack to match</summary>
     public bool StageMode { get; set; }
     /// <summary>Shows the name of the clip playing (and the last few) at the top of the frame</summary>
@@ -250,6 +252,7 @@ public static class PetHost
             {
                 pet = new PetAnimator(app.Vfs, app.Character) { AutoActions = ps.AutoActions && testOut is null };
                 ApplyPlayback(pet, ps);
+                pet.Favorites = ps.Favorites;
                 app.Pet = pet;
             }
             double now = clock.Elapsed.TotalSeconds;
@@ -527,6 +530,11 @@ public static class PetHost
             if (pet.IsLoading) ImGui.TextDisabled(L("（動作載入中…）", "(loading motions...)"));
             ImGui.Separator();
             if (ImGui.MenuItem(L("自己隨機做動作", "Act on its own"), null, pet.AutoActions)) { pet.AutoActions = !pet.AutoActions; save(); }
+            if (ps.Favorites.Count > 0)
+            {
+                ImGui.TextDisabled(L($"（只從 {ps.Favorites.Count} 個打星號的動作挑）", $"(picks from the {ps.Favorites.Count} starred moves)"));
+                if (ImGui.MenuItem(L("清除所有星號", "Clear all stars"))) { ps.Favorites.Clear(); save(); }
+            }
             if (ImGui.BeginMenu(L("隨機動作的停頓", "Rest between random actions")))
             {
                 DrawPauseSettings(pet, ps, save);
@@ -631,6 +639,7 @@ public static class PetHost
         ImGui.SetNextItemWidth(-1);
         ImGui.InputTextWithHint("##gfilter", L("搜尋招式名稱", "Search"), ref _guestFilter, 64);
         DrawPlaybackRow(pet, ps, save);
+        DrawFavoriteNote(ps, save);
 
         float buttons = ImGui.GetFrameHeightWithSpacing();
         ImGui.BeginChild("##gmoves", new Vector2(0, -buttons), ImGuiChildFlags.Border, ImGuiWindowFlags.None);
@@ -654,6 +663,7 @@ public static class PetHost
                         _ => L("勝利姿勢", "Win poses"),
                     });
                 }
+                if (StarButton(PetAnimator.GuestKey(m), ps, save)) ImGui.SameLine();
                 if (ImGui.Selectable($"{m.Name}  ({m.First.FrameCount:0})##{m.Group}{m.Name}", false))
                 {
                     if (pet.Pose is not null) ClearPose(pet, ps, save);
@@ -757,6 +767,39 @@ public static class PetHost
             if (ImGui.MenuItem(L(zh, en), null, ps.PauseMin == a && ps.PauseMax == b)) { ps.PauseMin = a; ps.PauseMax = b; ApplyPlayback(pet, ps); save(); }
     }
 
+    /// <summary>The star in front of a move: starred moves are the only ones random actions pick from. Always true
+    /// (the caller puts the move's row on the same line).</summary>
+    private static bool StarButton(string key, PetSettings ps, Action save)
+    {
+        bool on = ps.Favorites.Contains(key);
+        ImGui.PushStyleColor(ImGuiCol.Text, on ? 0xFF33CCFF : 0xFF909090);
+        ImGui.PushStyleColor(ImGuiCol.Button, 0);
+        if (ImGui.SmallButton((on ? (_cjk ? "★" : "*") : (_cjk ? "☆" : "o")) + "##star" + key))
+        {
+            if (on) ps.Favorites.Remove(key); else ps.Favorites.Add(key);
+            save();
+        }
+        ImGui.PopStyleColor(2);
+        if (ImGui.IsItemHovered())
+            ImGui.SetTooltip(on ? L("取消星號", "Unstar") : L("打星號：隨機動作只會從打星號的動作裡挑", "Star: random actions pick only from starred moves"));
+        return true;
+    }
+
+    /// <summary>How many moves are starred (across fighters), and clearing them</summary>
+    private static void DrawFavoriteNote(PetSettings ps, Action save)
+    {
+        if (ps.Favorites.Count == 0)
+        {
+            ImGui.TextDisabled(L("點 ☆ 打星號：隨機動作就只會從打星號的動作裡挑（可以混合自己和其他角色的）",
+                                 "Star a move: random actions then pick only from starred moves (this fighter's and others' together)"));
+            return;
+        }
+        ImGui.AlignTextToFramePadding();
+        ImGui.TextColored(new Vector4(1f, 0.8f, 0.2f, 1f), L($"已打星號 {ps.Favorites.Count} 個：隨機動作只從這些裡挑", $"{ps.Favorites.Count} starred: random actions pick only from these"));
+        ImGui.SameLine();
+        if (ImGui.SmallButton(L("清除所有星號", "Clear all stars"))) { ps.Favorites.Clear(); save(); }
+    }
+
     private static void ClearPose(PetAnimator pet, PetSettings ps, Action save)
     {
         pet.SetPose(null);
@@ -805,6 +848,7 @@ public static class PetHost
 
         bool frozen = pet.PoseFrozen;
         DrawPlaybackRow(pet, ps, save);
+        DrawFavoriteNote(ps, save);
         if (ImGui.RadioButton(L("播放（重複）", "Play (loop)"), !frozen)) { pet.PoseFrozen = false; pet.SetPose(pet.Pose); Remember(); }
         ImGui.SameLine();
         if (ImGui.RadioButton(L("停在一格", "Hold one frame"), frozen)) { pet.PoseFrozen = true; pet.SetPose(pet.Pose); Remember(); }
@@ -821,6 +865,7 @@ public static class PetHost
         foreach (var c in pet.ClipsIn(lists[_poseList]))
         {
             if (_poseFilter.Length > 0 && !c.Name.Contains(_poseFilter, StringComparison.OrdinalIgnoreCase)) continue;
+            if (StarButton(pet.ClipKey(lists[_poseList], c), ps, save)) ImGui.SameLine();
             if (ImGui.Selectable($"{c.Name}  ({c.FrameCount:0})", pet.Pose == c))
             {
                 if (pet.PoseFrozen) pet.PoseFrame = Math.Min(pet.PoseFrame, Math.Max(c.FrameCount - 1, 0));
@@ -891,6 +936,7 @@ public static class PetHost
         builder.AddText(text);
         builder.AddText("其他角色的招式…（自己）（這個角色沒有可用的招式）超必殺技挑釁勝利姿勢點一下招式就會做一次搜尋招式名稱完成");
         builder.AddText(string.Concat(Ui.Loc.FighterIds.Select(Ui.Loc.Fighter)));
+        builder.AddText("★☆點打星號就只會從裡挑可以混合和已個清除所有取消這些");
         builder.AddText("停止動作隨機的停頓播放速度目前回到站姿直接輸入是遊戲原最短長秒拖曳或點一下小不停預設～，標題列可以移動視窗");
         builder.BuildRanges(out ImVector ranges);   // kept alive: the atlas is built after this returns
         // The viewer's interface size (Windows' display scaling by default: 150-200 % on 4K screens)
