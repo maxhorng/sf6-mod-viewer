@@ -250,9 +250,11 @@ public sealed partial class ViewerApp
         bool can = (n > 0 || skinOn || PaintedCount > 0 || (_exportSlot >= 0 && !_exportMulti) || multi && _exportSlots.Any(c => c != _settings.LastCostume) || HasActiveFusion)
             && (!_exportMulti || multi) && _fusionSlotLockError is null && _modName.Trim().Length > 0 && _source == Source.Costume && _loading is null && !FusionBusy;
         ImGui.BeginDisabled(!can);
-        if (Theme.PrimaryButton(Loc.T("Export mod") + "##export", new Vector2(-1, 38))) { _exportAgreed = false; ImGui.OpenPopup("##exportnotice"); }
+        if (Theme.PrimaryButton(Loc.T("Export mod") + "##export", new Vector2(-1, 38))) { _exportAgreed = false; ImGui.OpenPopup("###exportnotice"); }
         ImGui.EndDisabled();
         ImGui.EndDisabled();
+        // Tests (--uishot mod with SF6_UI_EXPORTNOTICE=1): the notice the export button opens
+        if (!_noticeTested && Environment.GetEnvironmentVariable("SF6_UI_EXPORTNOTICE") is not null) { _noticeTested = true; ImGui.OpenPopup("###exportnotice"); }
         DrawExportNotice();
         if (n == 0 && !skinOn && PaintedCount == 0 && _exportSlot < 0 && !_exportMulti && !HasActiveFusion) ImGui.TextDisabled(Loc.T("Edit materials or fuse an outfit first (Outfit Fusion / Edit tab)"));
 
@@ -282,7 +284,7 @@ public sealed partial class ViewerApp
         }
     }
 
-    private bool _exportAgreed;
+    private bool _exportAgreed, _noticeTested;
 
     /// <summary>Shown before every export: permission from the original mod's author, and crediting this tool</summary>
     private void DrawExportNotice()
@@ -291,7 +293,7 @@ public sealed partial class ViewerApp
         ImGui.SetNextWindowPos(vp.GetCenter(), ImGuiCond.Appearing, new Vector2(0.5f, 0.5f));
         ImGui.SetNextWindowSize(new Vector2(MathF.Min(vp.Size.X - 40, 34 * ImGui.GetFontSize()), 0), ImGuiCond.Appearing);
         bool open = true;
-        if (!ImGui.BeginPopupModal(Loc.T("Before you export") + "##exportnotice", ref open, ImGuiWindowFlags.NoSavedSettings)) return;
+        if (!ImGui.BeginPopupModal(Loc.T("Before you export") + "###exportnotice", ref open, ImGuiWindowFlags.NoSavedSettings)) return;
         ImGui.PushTextWrapPos(0);
         ImGui.TextColored(Theme.Warn, Loc.T("If this mod is not yours, ask its original author for permission before you publish it online."));
         ImGui.Spacing();
