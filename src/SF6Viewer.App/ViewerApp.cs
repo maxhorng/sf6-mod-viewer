@@ -257,7 +257,7 @@ public sealed partial class ViewerApp : IDisposable
                 case "hard": Environment.FailFast("guard test");  break;
                 case "throw": throw new InvalidOperationException("guard test");
             }
-            try { if (Environment.GetEnvironmentVariable("SF6_GUARD_TEST") == "apply") throw new InvalidDataException("guard test"); _model.Apply(m, _settings.MaxTextureSize); ApplyStoredErase(); }
+            try { if (Environment.GetEnvironmentVariable("SF6_GUARD_TEST") == "apply") throw new InvalidDataException("guard test"); _model.Apply(m, _settings.MaxTextureSize); ApplyStoredErase(); ApplyStoredPaint(); }
             catch (Exception ex)
             {
                 // A broken mod file got past the loader: show nothing rather than crash
@@ -354,11 +354,13 @@ public sealed partial class ViewerApp : IDisposable
         TakeExportScreenshot();
         // Strict mode: no model when files have problems that commonly make the game show none
         _model.Suppressed = _settings.StrictMode && !PetMode && _errors.Count > 0 && _loading is null;
-        // Erase mode holds the pose still, so the brush hits what's under it
-        if (_eraseMode && Pet is null) { }
+        // T-pose while editing (ticked in the Edit tab); erase mode holds the pose still, so the brush hits what's under it
+        bool editTPose = _settings.EditTPose && _editTabOpen && Pet is null;
+        if (editTPose) _model.Skeleton.SetBindPose();
+        else if (BrushMode && Pet is null) { }
         else if (Pet is not null) Pet.Update(dt, _model.Skeleton);
         else _anim.Update(dt, _model.Skeleton);
-        if (_settings.Physics && !_physicsBroken && !(_eraseMode && Pet is null))
+        if (_settings.Physics && !_physicsBroken && !(BrushMode && Pet is null) && !editTPose)
         {
             try { _model.Skeleton.Simulate(dt, _settings.PhysicsAmount, _settings.PhysicsGravityScale); }
             catch (Exception ex)
@@ -528,6 +530,8 @@ public sealed partial class ViewerApp : IDisposable
             if (!recolorOpen && !fusionOpen) _model.Highlight = null;
             if (!recolorOpen) _model.HighlightSlot = -1;
             if (!recolorOpen) _eraseMode = false;
+            if (!recolorOpen && _paintMode) { EndPaintStroke(); _paintMode = false; }
+            _editTabOpen = recolorOpen;
             if (_pendingTab == requested) _pendingTab = null;
             ImGui.EndTabBar();
         }
@@ -544,6 +548,7 @@ public sealed partial class ViewerApp : IDisposable
         DrawPanelSplitter(panelW);
         DrawViewportOverlay(panelW);
         UpdateErase();
+        UpdatePaint(ImGui.GetIO().DeltaTime);
         if (!EditorMode) Updater.DrawPrompt(_settings);
         DrawCrashNotice();
     }
@@ -750,6 +755,7 @@ public sealed partial class ViewerApp : IDisposable
         // Mouse hints, bottom of the view
         string hint = _eraseMode
             ? Loc.T("Left drag: erase    Shift: put back    Alt + left drag: orbit    Right drag: pan    Ctrl+Z: undo")
+            : _paintMode ? Loc.T("Left drag: spray    Shift: take paint away    Alt + left drag: orbit    Right drag: pan    Ctrl+Z: undo")
             : Loc.T("Left drag: orbit    Right drag: pan    Wheel: zoom    F5: reload");
         var hs = ImGui.CalcTextSize(hint);
         var p = new Vector2(panelW + (freeW - hs.X) / 2, io.DisplaySize.Y - hs.Y - 16);
@@ -995,7 +1001,11 @@ public sealed partial class ViewerApp : IDisposable
             Theme.HelpTip(Loc.T("Copies the saved edits from the vanilla/legacy slot into this mod so you can keep editing them here."));
         }
         // (Mod Editor launcher is now a standalone card at the bottom of the main viewer panel)
+        bool tpose = _settings.EditTPose;
+        if (ImGui.Checkbox(Loc.T("T-pose while editing") + "##edittpose", ref tpose)) { _settings.EditTPose = tpose; _settings.Save(); }
+        Theme.HelpTip(Loc.T("While this tab is open the model stands still in a T-pose (arms out), so parts under the arms and between the legs are easy to reach. Untick to play the motion again."));
         DrawEraseSection();
+        DrawPaintSection();
 
         // Swatches: pick one, then click parts (or "Paint all clothes")
         ImGui.SeparatorText(Loc.T("Brush"));

@@ -39,6 +39,8 @@ public sealed partial class ViewerApp
     private int _exportFormat;          // ExportFormat: 0 auto, 1 folder, 2 pak
     private int _exportSlot = -1;       // costume slot the mod replaces; -1 = the costume's own
     private int _exportSlotFor = -1;    // character * 1000 + costume the slot was picked for (another costume resets it)
+    private bool _exportMulti;          // export to several slots at once, one mod each ("<name> C<slot>")
+    private readonly SortedSet<int> _exportSlots = [];
     private Task<ExportResult>? _export;
     private readonly List<string> _exportLog = [];
     private ExportResult? _lastExport;
@@ -165,7 +167,7 @@ public sealed partial class ViewerApp
         // Costume slot: the mod can replace another of the fighter's slots (a slot swap).
         // Restricted so official DLC meshes can only ever be exported to their own official slot (e.g. C1 mod body + Vanilla C2 -> locked to C2).
         int slotKey = _settings.LastCharacter * 1000 + _settings.LastCostume;
-        if (_exportSlotFor != slotKey) { _exportSlot = -1; _exportSlotFor = slotKey; }
+        if (_exportSlotFor != slotKey) { _exportSlot = -1; _exportSlotFor = slotKey; _exportSlots.Clear(); }
         bool fusionLocked = HasActiveFusion && (_fusionRequiredSlot is not null || _fusionSlotLockError is not null);
         bool canSwapSlot = _source == Source.Costume && !fusionLocked
                            && (HasActiveFusion || RecolorExporter.CanSwapSlot(_vfs, _settings.LastCharacter, _settings.LastCostume));
@@ -175,9 +177,32 @@ public sealed partial class ViewerApp
             _exportSlot = -1;
         var slots = _catalog.TryGetValue(_settings.LastCharacter, out var cl) ? cl.Where(c => c != _settings.LastCostume && c != 0).ToList() : [];
         string SlotName(int c) => c < 0 ? Loc.F("Same as now (costume {0})", _settings.LastCostume) : Loc.F("Costume {0}", c);
+        if (!canSwapSlot) _exportMulti = false;
+        ImGui.BeginDisabled(!canSwapSlot);
+        ImGui.Checkbox(Loc.T("Export to several slots at once") + "##expmulti", ref _exportMulti);
+        ImGui.EndDisabled();
+        Theme.HelpTip(Loc.T("Makes one mod per ticked slot, each named with its slot at the end (e.g. \"My mod C1\", \"My mod C2\")."));
+        if (_exportMulti)
+        {
+            var all = new[] { _settings.LastCostume }.Concat(slots).Order().ToList();
+            if (_exportSlots.Count == 0) _exportSlots.Add(_settings.LastCostume);
+            float cw = 70 * Theme.Scale;
+            int perRow = Math.Max(1, (int)((ImGui.GetContentRegionAvail().X + ImGui.GetStyle().ItemSpacing.X) / cw));
+            for (int k = 0; k < all.Count; k++)
+            {
+                int c = all[k];
+                if (k % perRow != 0) ImGui.SameLine(k % perRow * cw);
+                bool on = _exportSlots.Contains(c);
+                if (ImGui.Checkbox($"C{c}##expms{c}", ref on)) { if (on) _exportSlots.Add(c); else _exportSlots.Remove(c); }
+            }
+            ImGui.PushTextWrapPos(0);
+            ImGui.TextColored(Theme.TextDim, _exportSlots.Count == 0 ? Loc.T("Tick at least one slot.")
+                : Loc.F("{0} mods: {1}", _exportSlots.Count, string.Join(", ", _exportSlots.Select(c => SlotModName(_modName, c)))));
+            ImGui.PopTextWrapPos();
+        }
         Theme.Row(Loc.T("Costume slot"), 90);
         ImGui.SetNextItemWidth(-1);
-        ImGui.BeginDisabled(!canSwapSlot);
+        ImGui.BeginDisabled(!canSwapSlot || _exportMulti);
         if (ImGui.BeginCombo("##expslot", SlotName(_exportSlot)))
         {
             foreach (int c in new[] { -1 }.Concat(slots))
@@ -206,7 +231,7 @@ public sealed partial class ViewerApp
             ImGui.TextColored(Theme.TextDim, Loc.T("Official costume (.pak): slot swap is disabled; same-slot recolor is available."));
             ImGui.PopTextWrapPos();
         }
-        else if (_exportSlot >= 0)
+        else if (_exportSlot >= 0 && !_exportMulti)
         {
             ImGui.PushTextWrapPos(0);
             ImGui.TextColored(Theme.TextDim, Loc.F("In game, costume {0} will show this costume. Always a complete mod.", _exportSlot));
@@ -221,13 +246,15 @@ public sealed partial class ViewerApp
             _exportDirPick = null;
         }
         ImGui.Spacing();
-        bool can = (n > 0 || skinOn || _exportSlot >= 0 || HasActiveFusion) && _fusionSlotLockError is null && _modName.Trim().Length > 0 && _source == Source.Costume && _loading is null && !FusionBusy;
+        bool multi = _exportMulti && _exportSlots.Count > 0;
+        bool can = (n > 0 || skinOn || PaintedCount > 0 || (_exportSlot >= 0 && !_exportMulti) || multi && _exportSlots.Any(c => c != _settings.LastCostume) || HasActiveFusion)
+            && (!_exportMulti || multi) && _fusionSlotLockError is null && _modName.Trim().Length > 0 && _source == Source.Costume && _loading is null && !FusionBusy;
         ImGui.BeginDisabled(!can);
         if (Theme.PrimaryButton(Loc.T("Export mod") + "##export", new Vector2(-1, 38))) { _exportAgreed = false; ImGui.OpenPopup("##exportnotice"); }
         ImGui.EndDisabled();
         ImGui.EndDisabled();
         DrawExportNotice();
-        if (n == 0 && !skinOn && _exportSlot < 0 && !HasActiveFusion) ImGui.TextDisabled(Loc.T("Edit materials or fuse an outfit first (Outfit Fusion / Edit tab)"));
+        if (n == 0 && !skinOn && PaintedCount == 0 && _exportSlot < 0 && !_exportMulti && !HasActiveFusion) ImGui.TextDisabled(Loc.T("Edit materials or fuse an outfit first (Outfit Fusion / Edit tab)"));
 
         // Progress and result
         if (_export is not null || _exportLog.Count > 0)
@@ -286,6 +313,10 @@ public sealed partial class ViewerApp
         ImGui.EndPopup();
     }
 
+    /// <summary>"&lt;name&gt; C&lt;slot&gt;", replacing a slot already at the end of the name</summary>
+    private static string SlotModName(string name, int slot) =>
+        System.Text.RegularExpressions.Regex.Replace(name.Trim(), @"\s+C\d+$", "", System.Text.RegularExpressions.RegexOptions.IgnoreCase) + $" C{slot}";
+
     /// <summary>Called at the start of RenderScene: the screenshot for the mod page, then the export itself</summary>
     private void TakeExportScreenshot()
     {
@@ -328,11 +359,33 @@ public sealed partial class ViewerApp
         var req = new ExportRequest(vfs, _settings.LastCharacter, _settings.LastCostume, preset, edits, _exportDir, _modName.Trim(),
             _modAuthor.Trim(), _modDesc.Trim(), screenshot, _includeImported || HasActiveFusion || erased.Count > 0, (ExportFormat)_exportFormat, targetSlot,
             _edits.AllPresetColors(_settings.LastCharacter, _settings.LastCostume, _activeModId),
-            HasFusion: HasActiveFusion, FusionRequiredSlot: _fusionRequiredSlot, FusionSlotLockError: _fusionSlotLockError, FusionPartNumber: _fusionPartNumber, HasMeshEdits: erased.Count > 0);
+            HasFusion: HasActiveFusion, FusionRequiredSlot: _fusionRequiredSlot, FusionSlotLockError: _fusionSlotLockError, FusionPartNumber: _fusionPartNumber, HasMeshEdits: erased.Count > 0, Paint: PaintForExport());
         lock (_exportLog) { _exportLog.Clear(); _exportLog.AddRange(eraseLog); }
         _lastExport = null;
         _edits.SaveIfChanged(force: true);
-        _export = Task.Run(() => RecolorExporter.Run(req, s => { lock (_exportLog) _exportLog.Add(s); }));
+        void Log(string s) { lock (_exportLog) _exportLog.Add(s); }
+        if (!_exportMulti || _exportSlots.Count == 0 || HasActiveFusion)
+        {
+            _export = Task.Run(() => RecolorExporter.Run(req, Log));
+            return;
+        }
+        // Several slots: one mod per slot, one after another, each named with its slot
+        var targets = _exportSlots.ToList();
+        int own = _settings.LastCostume;
+        string baseName = req.ModName;
+        _export = Task.Run(() =>
+        {
+            var zips = new List<string>();
+            ExportResult? last = null;
+            foreach (int slot in targets)
+            {
+                Log(Loc.F("--- Costume {0} ---", slot));
+                var r = RecolorExporter.Run(req with { TargetCostume = slot == own ? null : slot, ModName = SlotModName(baseName, slot), IncludeModFiles = req.IncludeModFiles || slot != own }, Log);
+                if (r.Ok && r.ZipPath is { } z) { zips.Add(z); last = r; }
+                else Log(Loc.F("Costume {0}: not exported", slot));
+            }
+            return new ExportResult(zips.Count > 0, last?.ModFolder, zips.Count > 0 ? string.Join(Environment.NewLine, zips) : null, []);
+        });
     }
 
     // ---------------------------------------------------------- import

@@ -546,6 +546,7 @@ public static class OutfitFusion
 
 
         var mergedMesh = MeshWriter.Merge(mergePieces, baseSkeletonSource: skelBase);
+        DisableHavokCloth(baseVfs, sourceBVfs, character, costume, sourceA, sourceB, mergedMesh, memoryFiles, warnings);
         memoryFiles[sourceA.MeshPath] = MeshWriter.Write(mergedMesh);
         memoryFiles[sourceA.MdfPath] = Mdf2Writer.Write(mergedMdfMats);
 
@@ -694,6 +695,52 @@ public static class OutfitFusion
             }
         }
         return names;
+    }
+
+    /// <summary>
+    /// The rebuilt mesh no longer matches the slot's Havok cloth (made for the original mesh's vertices), so the cloth
+    /// is switched off in the part's havok.user (the cloth file it names is shipped too, so the reference still
+    /// resolves) and the pieces only the cloth moved follow the body next to them (see <see cref="HavokClothFix"/>).
+    /// </summary>
+    private static void DisableHavokCloth(GameFileSystem baseVfs, GameFileSystem sourceBVfs, int character, int costume,
+        FusionSourcePart sourceA, FusionSourcePart sourceB, MeshData merged, Dictionary<string, byte[]> memoryFiles, List<string> warnings)
+    {
+        var clothNames = new HashSet<string>(StringComparer.Ordinal);
+        bool any = false;
+        foreach (var (vfs, p) in new[] { (baseVfs, sourceA), (sourceBVfs, sourceB) })
+            if (FindHavokClothBytes(vfs, p.Character, p.Costume, p.PartNumber) is { } hb) { clothNames.UnionWith(HavokClothFix.Names(hb)); any = true; }
+
+        int disabled = 0;
+        var aUsers = HavokClothFix.UserPaths(character, costume, sourceA.PartNumber).ToList();
+        var bUsers = HavokClothFix.UserPaths(sourceB.Character, sourceB.Costume, sourceB.PartNumber).ToList();
+        for (int i = 0; i < aUsers.Count; i++)
+        {
+            byte[]? user = baseVfs.ReadFile(aUsers[i]);
+            if (user is null && sourceB.Character == character && sourceBVfs.ReadFile(bUsers[i]) is { } bu)
+                user = HavokClothFix.Retarget(bu, character, sourceB.Costume, costume);
+            if (user is null) continue;
+            any = true;
+            if (HavokClothFix.Disabled(user) is not { } off) { warnings.Add("This part's Havok cloth file has an unknown layout and wasn't switched off; its cloth may look wrong in game."); continue; }
+            memoryFiles[aUsers[i]] = off;
+            disabled++;
+            if (HavokClothFix.ClothPath(off) is { } cloth && !memoryFiles.ContainsKey(cloth) && baseVfs.ReadFile(cloth) is { } cb)
+                memoryFiles[cloth] = cb;
+        }
+        if (!any) return;
+
+        // Bones only the cloth moved: named by the cloth, not in the fighter's skeleton, not moved by chains or joint drivers
+        var alive = HavokClothFix.FighterJoints(baseVfs, character);
+        if (alive.Count == 0) return;   // without the skeleton every costume bone would look dead
+        alive.UnionWith(ChainBoneNames(baseVfs, sourceA));
+        alive.UnionWith(ChainBoneNames(sourceBVfs, sourceB));
+        alive.UnionWith(HavokClothFix.DriverTargets(baseVfs, sourceA.MeshPath));
+        alive.UnionWith(HavokClothFix.DriverTargets(sourceBVfs, sourceB.MeshPath));
+        var dead = HavokClothFix.ClothParticles(merged, clothNames, alive);
+        int moved = HavokClothFix.FollowNearest(merged, dead);
+        if (Environment.GetEnvironmentVariable("SF6_HAVOKFIX_LOG") is not null)
+            Console.WriteLine($"[havokfix] disabled {disabled} havok.user, {dead.Count} cloth-only bones, {moved} vertices re-skinned: {string.Join(",", dead.Order())}");
+        if (disabled > 0)
+            warnings.Add("Havok cloth is switched off for this part, because it only fits the original model. Pieces only the cloth moved now follow the body.");
     }
 
     private static byte[]? FindHavokClothBytes(GameFileSystem vfs, int ch, int co, int part)

@@ -169,7 +169,8 @@ if (cli.Length >= 5 && cli[0] == "--export")
     var res = SF6Viewer.App.Editing.RecolorExporter.Run(new(exportVfs ?? vfs, ch, co, col > 0 ? SF6Viewer.Formats.Rsz.CostumeColorPreset.PresetPath(ch, co, col) : null, edits,
         cli[4], cli.Length > 5 ? cli[5] : "Test Recolor", "tester", "", null, Environment.GetEnvironmentVariable("SF6_EXPORT_ONLY_RECOLOR") is null,
         Environment.GetEnvironmentVariable("SF6_EXPORT_FORMAT") switch { "pak" => SF6Viewer.App.Editing.ExportFormat.Pak, "folder" => SF6Viewer.App.Editing.ExportFormat.Folder, _ => SF6Viewer.App.Editing.ExportFormat.Auto },
-        Environment.GetEnvironmentVariable("SF6_EXPORT_SLOT") is { } slot ? int.Parse(slot) : null, store.AllPresetColors(ch, co, modId), HasMeshEdits: erasedFiles.Count > 0), s => Console.WriteLine($"[{sw.Elapsed.TotalSeconds:F1}s] {s}"));
+        Environment.GetEnvironmentVariable("SF6_EXPORT_SLOT") is { } slot ? int.Parse(slot) : null, store.AllPresetColors(ch, co, modId), HasMeshEdits: erasedFiles.Count > 0,
+        Paint: SF6Viewer.App.Editing.PaintStore.Load().All(SF6Viewer.App.Rendering.MaterialEditStore.CostumeKey(ch, co, modId))), s => Console.WriteLine($"[{sw.Elapsed.TotalSeconds:F1}s] {s}"));
     Console.WriteLine(res.Ok ? $"OK {res.ModFolder}" : "FAILED");
     return;
 }
@@ -365,9 +366,12 @@ window.Load += () =>
     var uiSettings = SF6Viewer.App.Ui.ViewerSettings.Load();
     SF6Viewer.App.Ui.Loc.Set(uiShot && cli.Length > 2 ? cli[2] : uiSettings.Language);
     imgui = new ImGuiController(gl, window, input, () => SF6Viewer.App.Ui.Theme.Setup(uiSettings.GameRoot, uiSettings.EffectiveUiScale));
+    SF6Viewer.App.Ui.ImGuiKeyGuard.Install(imgui, input);   // unknown keys would otherwise close the program
     app = new ViewerApp(gl, editorStart, editorMode: editorMode || (uiShot && cli.Length > 3 && cli[3] is "mod" or "fusion"));
     if (uiShot) app.ForceTab = cli.Length > 3 ? cli[3] : "char";
     if (uiShot && Environment.GetEnvironmentVariable("SF6_UI_ERASE") is not null) app.StartEraseModeForTest();
+    if (uiShot && Environment.GetEnvironmentVariable("SF6_UI_PAINT") is not null) app.StartPaintModeForTest();
+    if (uiShot && Environment.GetEnvironmentVariable("SF6_UI_MULTISLOT") is { } uiSlots) app.MultiSlotForTest(uiSlots);
     if (uiShot && Environment.GetEnvironmentVariable("SF6_UI_SELECT") is { } uiSel) app.SelectMaterialForTest(uiSel);
     // SF6_UPDATE_PREVIEW: --uishot with the "update available" window (needs a build with an older -p:Version)
     if (uiShot && Environment.GetEnvironmentVariable("SF6_UPDATE_PREVIEW") is not null)
@@ -432,6 +436,11 @@ window.Render += dt =>
         app.FrameForSnapshot(cli.Length > 4 ? float.Parse(cli[4]) : 0f, cli.Length > 5 ? cli[5] : "full");
         if (Environment.GetEnvironmentVariable("SF6_ERASE_BRUSH") is { } eraseSpec) { SF6Viewer.App.Rendering.Snapshot.Capture(gl, 1024, 1024, (w, h) => app.RenderScene(w, h), cli[1] + ".before.png"); app.EraseForSnapshot(eraseSpec, 1024, 1024); }
         SF6Viewer.App.Rendering.Snapshot.Capture(gl, 1024, 1024, (w, h) => app.RenderScene(w, h), cli[1]);
+        if (Environment.GetEnvironmentVariable("SF6_PAINT_BRUSH") is { } paintSpec)
+        {
+            foreach (var dab in paintSpec.Split(';')) app.PaintForSnapshot(dab, 1024, 1024);
+            SF6Viewer.App.Rendering.Snapshot.Capture(gl, 1024, 1024, (w, h) => app.RenderScene(w, h), cli[1] + ".painted.png");
+        }
         Console.WriteLine(app.Status);
         foreach (var w in app.Warnings) Console.WriteLine("  warning: " + w);
         window.Close();

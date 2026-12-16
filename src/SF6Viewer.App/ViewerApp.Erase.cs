@@ -17,6 +17,8 @@ public sealed partial class ViewerApp
 {
     private readonly EraseStore _erase = EraseStore.Load();
     private bool _eraseMode;
+    /// <summary>The Edit tab was open last frame (for the T-pose option)</summary>
+    private bool _editTabOpen;
     private float _eraseRadius = 28f;
     private float _eraseDepthCm = 3f;
     private bool _eraseClothesOnly = true;
@@ -27,7 +29,7 @@ public sealed partial class ViewerApp
     private GameFileSystem? _eraseExportVfs;
 
     /// <summary>The left mouse button paints with the eraser (Program.cs then doesn't turn the camera).</summary>
-    public bool EraseBrushActive => _eraseMode && _source == Source.Costume && _model.Parts.Count > 0 && !ImGui.GetIO().KeyAlt;
+    public bool EraseBrushActive => BrushMode && _source == Source.Costume && _model.Parts.Count > 0 && !ImGui.GetIO().KeyAlt;
 
     /// <summary>Tests (--uishot with SF6_UI_SELECT="part|material"): that material opened in the Edit tab.</summary>
     public void SelectMaterialForTest(string key) => _selectedMat = key;
@@ -178,7 +180,7 @@ public sealed partial class ViewerApp
         {
             if (Theme.PrimaryButton(Loc.T("Stop erasing") + "##erasetoggle", new Vector2(-1, 30))) _eraseMode = false;
         }
-        else if (ImGui.Button(Loc.T("Erase parts of the clothes...") + "##erasetoggle", new Vector2(-1, 30))) _eraseMode = true;
+        else if (ImGui.Button(Loc.T("Erase parts of the clothes...") + "##erasetoggle", new Vector2(-1, 30))) { if (_paintMode) EndPaintStroke(); _paintMode = false; _eraseMode = true; }
         Theme.HelpTip(Loc.T("Rub out the parts of the clothes you don't want with the mouse, like an eraser. The export writes the meshes without them."));
 
         int count = ErasedCount;

@@ -14,7 +14,8 @@ public sealed record ExportRequest(
     string OutputFolder, string ModName, string Author, string Description, byte[]? ScreenshotPng, bool IncludeModFiles, ExportFormat Format = ExportFormat.Auto,
     int? TargetCostume = null, IReadOnlyDictionary<int, Dictionary<string, Vector3>>? PresetColors = null,
     bool HasFusion = false, int? FusionRequiredSlot = null, string? FusionSlotLockError = null, int FusionPartNumber = 1,
-    bool HasMeshEdits = false);   // erase mode: Vfs holds meshes with erased triangles (memory files)
+    bool HasMeshEdits = false,   // erase mode: Vfs holds meshes with erased triangles (memory files)
+    IReadOnlyDictionary<string, PaintLayer>? Paint = null);   // paint mode: "part|material" → its sprayed color
 
 /// <summary>Folder = loose files for Fluffy; Pak = one .pak (Fluffy installs it as the newest patch pak, so it wins over
 /// pak-installed mods); Auto = a pak when the costume comes from a pak mod, otherwise a folder</summary>
@@ -38,7 +39,23 @@ public static class RecolorExporter
     /// <summary>Marks a folder as one of our exports, the only kind an export may replace</summary>
     private const string ExportMarker = ".sf6modviewer_export";
 
-    private sealed record Edited(CpuPart Part, int MatIndex, CpuMaterial Mat, MdfMaterial Mdf, MaterialEdit Edit, string Albedo, string? Cmask1, string? Cmask2);
+    /// <param name="Paint">Paint mode's color over the material, laid over the edit</param>
+    /// <param name="Coverage">Where the paint is (grown by a few texels), on the paint layer's grid</param>
+    /// <param name="LocalOnly">Only painted (no color edit) and the color masks on the same UVs: only the painted texels are
+    /// changed, so the rest of the material keeps the game's costume colors</param>
+    private sealed record Edited(CpuPart Part, int MatIndex, CpuMaterial Mat, MdfMaterial Mdf, MaterialEdit Edit, string Albedo, string? Cmask1, string? Cmask2,
+        PaintLayer? Paint = null, bool[]? Coverage = null, bool LocalOnly = false)
+    {
+        /// <summary>The color map is repainted (by the edit or the paint)</summary>
+        public bool Recolors => Edit.ChangesColor || Paint is not null;
+        public bool Covered(float u, float v)
+        {
+            if (Coverage is null || Paint is null) return true;
+            int n = Paint.Size;
+            u -= MathF.Floor(u); v -= MathF.Floor(v);
+            return Coverage[Math.Min((int)(v * n), n - 1) * n + Math.Min((int)(u * n), n - 1)];
+        }
+    }
     /// <summary>A material made see-through or hidden: its alpha map (ATOS, alpha in red) is scaled (or created if it used a null placeholder) and alpha test / dither enabled</summary>
     private sealed record SeeThrough(CpuPart Part, int MatIndex, CpuMaterial Mat, MdfMaterial Mdf, float Opacity, string? AtosType, string? Atos,
         MaterialEdit Edit, string? Cmask1, string? Cmask2);
@@ -146,7 +163,13 @@ public static class RecolorExporter
                 for (int i = 0; i < part.Materials.Count; i++)
                 {
                     var mat = part.Materials[i];
-                    if (!r.Edits.TryGetValue(MaterialEditStore.MaterialKey(part.Label, mat.Name), out var e) || !e.Enabled) continue;
+                    string matKey = MaterialEditStore.MaterialKey(part.Label, mat.Name);
+                    var paint = r.Paint?.GetValueOrDefault(matKey);
+                    if (!r.Edits.TryGetValue(matKey, out var e) || !e.Enabled)
+                    {
+                        if (paint is null) continue;
+                        e = new MaterialEdit { Amount = 0 };   // only painted
+                    }
                     if (!mdfs.TryGetValue(part, out var mm)) { Log(string.Format(Loc("{0}: skipped, the part has no material file of its own"), mat.Name)); continue; }
                     var m = mm.FirstOrDefault(x => x.Name == mat.Name);
                     if (m is not null && e.ChangesOpacity)
@@ -163,13 +186,16 @@ public static class RecolorExporter
                         else
                             Log(string.Format(Loc("{0}: can't be made see-through (the material has no alpha map)"), mat.Name));
                     }
-                    if (!e.ChangesColor && e.Gloss is null && !e.HasRegionMetal && !e.HasRegionGloss) continue;   // only the opacity
+                    if (!e.ChangesColor && e.Gloss is null && !e.HasRegionMetal && !e.HasRegionGloss && paint is null) continue;   // only the opacity
                     var albedo = m?.FindTexture(ModelLoader.AlbedoTypes);
                     if (m is null || albedo is null || albedo.StartsWith("systems/", StringComparison.OrdinalIgnoreCase))
                     { Log(string.Format(Loc("{0}: skipped, no color texture"), mat.Name)); continue; }
                     // A loaded export of ours is painted again on top of its exported texture: edits are stored per mod
                     // fingerprint, so these are new edits, not the ones already baked in
-                    edited.Add(new Edited(part, i, mat, m, e, albedo, Tex(m, "CustomizeColor_Mask"), Tex(m, "CustomizeColor_Mask2")));
+                    bool local = paint is not null && !e.ChangesColor && !e.HasRegionMetal && !mat.CmaskUv1;
+                    edited.Add(new Edited(part, i, mat, m, e, albedo, Tex(m, "CustomizeColor_Mask"), Tex(m, "CustomizeColor_Mask2"),
+                        paint, paint is null ? null : PaintCoverage(paint, 3), local));
+                    if (paint is not null) Log(string.Format(Loc("{0}: painted with the airbrush"), mat.Name));
                     if (mat.WholeTint && mat.Tint is { } t && t[0].W > 0 && hairNoted.Add(part.Label))
                         Log(string.Format(Loc("{0}: the color preset tints this hair as a whole; in game it still mixes with the preset color"), part.Label));
                 }
@@ -221,7 +247,7 @@ public static class RecolorExporter
             (byte[] px, int w, int h)? RegionMask(string? path) => path is not null && regionMasks.TryGetValue(path, out var c) ? c : null;
 
             // 1. Albedo textures
-            foreach (var group in edited.Where(e => e.Edit.ChangesColor || e.Edit.HasRegionMetal).GroupBy(e => e.Albedo, StringComparer.OrdinalIgnoreCase))
+            foreach (var group in edited.Where(e => e.Recolors || e.Edit.HasRegionMetal).GroupBy(e => e.Albedo, StringComparer.OrdinalIgnoreCase))
             {
                 Log(string.Format(Loc("Painting {0}..."), Path.GetFileName(group.Key)));
                 var (tex, raw) = ReadTex(vfs, group.Key);
@@ -259,6 +285,7 @@ public static class RecolorExporter
                 var lut = SrgbToLinearTable();
                 // The material's own metal (its Metallic times the color map's "dielectric" alpha), for regions that change it
                 var origMetal = editedHere.Select(e => e.Mdf.Properties.TryGetValue("Metallic", out var mp) && mp.Length > 0 ? mp[0] : 0f).ToArray();
+                var changed = new bool[w * h];
                 Parallel.For(0, h, y =>
                 {
                     for (int x = 0; x < w; x++)
@@ -266,13 +293,25 @@ public static class RecolorExporter
                         int i = y * w + x, o = owner[i];
                         if (o < 0 || o >= editedHere.Count) continue;
                         var e = editedHere[o];
+                        float u0 = (x + 0.5f) / w, v0 = (y + 0.5f) / h;
+                        if (e.LocalOnly && !e.Covered(u0, v0)) continue;   // unpainted: as it was, the game's colors still apply
+                        changed[i] = true;
                         var a = new Vector3(lut[rgba[i * 4]], lut[rgba[i * 4 + 1]], lut[rgba[i * 4 + 2]]);
-                        float u = (x + 0.5f) / w, v = (y + 0.5f) / h;
+                        float u = u0, v = v0;
                         if (e.Mat.CmaskUv1 && uv1 is not null) { u = uv1[i * 2]; v = uv1[i * 2 + 1]; }
                         var k1 = Sample(Mask(e.Cmask1), u, v); var k2 = Sample(Mask(e.Cmask2), u, v);
-                        if (e.Edit.ChangesColor)
+                        if (e.Recolors)
                         {
                             a = Shade(a, e.Mat, e.Edit, k1, k2);
+                            // The paint goes over the result as the preview shows it (after BaseColor), which the game multiplies in again
+                            if (e.Paint is not null && e.Paint.Sample(u0, v0) is var (pr, pg, pb, pa) && pa > 0)
+                            {
+                                var bc = e.Mat.BaseColor ?? Vector3.One;
+                                var shown = a * bc;
+                                var pl = new Vector3(lut[(int)MathF.Round(pr * 255)], lut[(int)MathF.Round(pg * 255)], lut[(int)MathF.Round(pb * 255)]);
+                                shown += (pl - shown) * Math.Clamp(pa, 0, 1);
+                                a = Vector3.Clamp(shown / Vector3.Max(bc, new Vector3(0.05f)), Vector3.Zero, Vector3.One);
+                            }
                             rgba[i * 4] = ToSrgb(a.X); rgba[i * 4 + 1] = ToSrgb(a.Y); rgba[i * 4 + 2] = ToSrgb(a.Z);
                         }
                         // The color map's alpha is "dielectric": white = not metal, dark = metal (zips, buckles)
@@ -288,8 +327,6 @@ public static class RecolorExporter
 
                 Log(string.Format(Loc("Encoding {0} ({1}x{2})..."), Path.GetFileName(group.Key), w, h));
                 var np = NewPath(group.Key);
-                int nEdited = editedHere.Count;
-                var changed = Array.ConvertAll(owner, o => o >= 0 && o < nEdited);
                 WriteTex(np, TexWriter.WriteBc7Changed(raw!, tex, rgba, w, h, changed) ?? TexWriter.WriteBc7(raw!, rgba, w, h, srgb: true));
                 replace[group.Key] = np;
             }
@@ -336,7 +373,7 @@ public static class RecolorExporter
             }
 
             // 2. Color masks: cleared under the edited materials, so the preset's colors no longer tint them in game
-            var maskUses = edited.Where(e => e.Edit.ChangesColor).SelectMany(e => new[] { (e, path: e.Cmask1), (e, path: e.Cmask2) })
+            var maskUses = edited.Where(e => e.Recolors).SelectMany(e => new[] { (e, path: e.Cmask1), (e, path: e.Cmask2) })
                                  .Where(x => x.path is not null && !x.path.StartsWith("systems/", StringComparison.OrdinalIgnoreCase));
             foreach (var group in maskUses.GroupBy(x => x.path!, StringComparer.OrdinalIgnoreCase))
             {
@@ -347,12 +384,20 @@ public static class RecolorExporter
                 var px = TexDecoder.DecodeRgba32(tex);
                 var owner = new int[w * h];
                 Array.Fill(owner, -1);
-                foreach (var (e, _) in group) Rasterize(e.Part.Mesh, e.MatIndex, w, h, e.Mat.CmaskUv1, owner, 0, null);
+                // Id 0: the whole material is repainted, cleared everywhere; ids 1..: only painted, cleared where the paint is
+                var locals = group.Select(x => x.e).Where(e => e.LocalOnly).ToList();
+                for (int k = 0; k < locals.Count; k++) Rasterize(locals[k].Part.Mesh, locals[k].MatIndex, w, h, false, owner, k + 1, null);
+                foreach (var (e, _) in group.Where(x => !x.e.LocalOnly)) Rasterize(e.Part.Mesh, e.MatIndex, w, h, e.Mat.CmaskUv1, owner, 0, null);
                 Dilate(owner, null, w, h, 2);
+                var cleared = new bool[w * h];
                 for (int i = 0; i < owner.Length; i++)
-                    if (owner[i] == 0) px[i * 4] = px[i * 4 + 1] = px[i * 4 + 2] = px[i * 4 + 3] = 0;
+                {
+                    int o = owner[i];
+                    if (o < 0 || o > 0 && !locals[o - 1].Covered((i % w + 0.5f) / w, (i / w + 0.5f) / h)) continue;
+                    px[i * 4] = px[i * 4 + 1] = px[i * 4 + 2] = px[i * 4 + 3] = 0;
+                    cleared[i] = true;
+                }
                 var np = NewPath(group.Key);
-                var cleared = Array.ConvertAll(owner, o => o == 0);
                 WriteTex(np, TexWriter.WriteBc7Changed(raw!, tex, px, w, h, cleared) ?? TexWriter.WriteBc7(raw!, px, w, h, srgb: tex.Format.IsSrgb()));
                 replace[group.Key] = np;
             }
@@ -1015,6 +1060,11 @@ public static class RecolorExporter
         [".user"] = "2", [".jcns"] = "22", [".havokcloth"] = "1.x64", [".chain"] = "52", [".gpbf"] = "2", [".rcol"] = "25", [".clsp"] = "3",
     };
 
+    private static readonly Dictionary<string, string> MeshVersions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        [".mesh"] = "230110883", [".mdf2"] = "31",
+    };
+
     /// <returns>Files written, or -1 when the costume has no scene to move</returns>
     private static int MoveScene(GameFileSystem vfs, int ch, int source, int target, List<CostumePart> parts, Func<string, string> local, Action<string> log)
     {
@@ -1065,7 +1115,20 @@ public static class RecolorExporter
             }
             if (!seen.Add(res)) continue;
             var ext = Path.GetExtension(res);
-            if (!ResourceVersions.TryGetValue(ext, out var ver)) continue;   // meshes, materials and textures: steps 2 and 4
+            if (MeshVersions.TryGetValue(ext, out var mver))
+            {
+                // A mesh or material the scene loads from the source slot that isn't one of the costume's parts (C2's own
+                // x-ray skeleton, part 10): the scene now names it at the target slot, so it goes there as it is; without
+                // it the game couldn't find the file and stopped loading the fighter
+                string mto = $"natives/stm/{res.Replace(srcDir, dstDir, StringComparison.OrdinalIgnoreCase).Replace(srcName, dstName, StringComparison.OrdinalIgnoreCase)}.{mver}".ToLowerInvariant();
+                if (File.Exists(local(mto))) continue;
+                if (vfs.ReadFile($"natives/stm/{res}.{mver}".ToLowerInvariant()) is not { } mb) { log(string.Format(Loc("Note: the costume's {0} wasn't found"), Path.GetFileName(res))); continue; }
+                Directory.CreateDirectory(Path.GetDirectoryName(local(mto))!);
+                File.WriteAllBytes(local(mto), mb);
+                written++;
+                continue;
+            }
+            if (!ResourceVersions.TryGetValue(ext, out var ver)) continue;   // textures: steps 2 and 4
             string from = $"natives/stm/{res}.{ver}".ToLowerInvariant();
             string to = $"natives/stm/{res.Replace(srcDir, dstDir, StringComparison.OrdinalIgnoreCase).Replace(srcName, dstName, StringComparison.OrdinalIgnoreCase)}.{ver}".ToLowerInvariant();
             byte[]? bytes = File.Exists(local(to)) ? File.ReadAllBytes(local(to)) : vfs.ReadFile(from);
@@ -1336,6 +1399,29 @@ public static class RecolorExporter
     {
         static float F(float n, float h, float s, float v) { float k = (n + h * 6f) % 6f; return v - v * s * Math.Clamp(MathF.Min(k, 4 - k), 0, 1); }
         return new Vector3(F(5, h, s, v), F(3, h, s, v), F(1, h, s, v));
+    }
+
+    /// <summary>Where a paint layer has any paint, grown by <paramref name="grow"/> texels (so the color map and the color
+    /// masks, at other sizes, agree at the edge)</summary>
+    private static bool[] PaintCoverage(PaintLayer l, int grow)
+    {
+        int n = l.Size;
+        var cov = new bool[n * n];
+        for (int i = 0; i < cov.Length; i++) cov[i] = l.Rgba[i * 4 + 3] > 0;
+        for (int s = 0; s < grow; s++)
+        {
+            var src = (bool[])cov.Clone();
+            Parallel.For(0, n, y =>
+            {
+                for (int x = 0; x < n; x++)
+                {
+                    int i = y * n + x;
+                    if (src[i]) continue;
+                    if (src[y * n + (x + 1) % n] || src[y * n + (x + n - 1) % n] || src[((y + 1) % n) * n + x] || src[((y + n - 1) % n) * n + x]) cov[i] = true;
+                }
+            });
+        }
+        return cov;
     }
 
     /// <summary>How much color region <paramref name="slot"/> covers a texel: its channel in color mask 1 (0-3) or 2 (4-7)</summary>

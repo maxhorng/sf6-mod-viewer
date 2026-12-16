@@ -184,6 +184,7 @@ public static class PetHost
             gl = window.CreateOpenGL();
             input = window.CreateInput();
             imgui = new ImGuiController(gl, window, input, ConfigureImGui);
+            SF6Viewer.App.Ui.ImGuiKeyGuard.Install(imgui, input);   // unknown keys would otherwise close the program
             app = new ViewerApp(gl, (ch, cos, col), petMode: true);
 
             if (window.Native?.Win32 is { } w32 && testOut is null)

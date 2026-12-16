@@ -41,7 +41,7 @@ public sealed unsafe class ModelRenderer : IDisposable
     private readonly int _uVp, _uLightDir, _uAmbient, _uCamPos, _uAlphaTest, _uAlphaRef, _uUseNormalMap, _uMode, _uHasAlbedo;
     private readonly int _uTint, _uHasTint, _uWholeTint, _uSoftAlpha, _uSkinned, _uSurface, _uMetal, _uSpecular, _uRoughScale, _uSkin, _uRoughMul, _uEye, _uSkinBump, _uBaseColor, _uSpecMul, _uCmaskUv1, _uTintLayers;
     private readonly int _uShadows, _uHdr, _uShadowPass, _uLightVP;
-    private readonly int _uEditMode, _uEditColor, _uEditAmount, _uEditBright, _uHighlight, _uOpacity, _uRegions, _uRegion, _uHighlightSlot;
+    private readonly int _uEditMode, _uEditColor, _uEditAmount, _uEditBright, _uHighlight, _uOpacity, _uRegions, _uRegion, _uHighlightSlot, _uHasPaint;
     private readonly float[] _regionScratch = new float[32];
     private uint _shadowFbo, _shadowTex;
     private int _shadowSize;
@@ -60,6 +60,8 @@ public sealed unsafe class ModelRenderer : IDisposable
     public string? Highlight { get; set; }
     /// <summary>With <see cref="Highlight"/>: only this color region of the material (-1 = the whole material)</summary>
     public int HighlightSlot { get; set; } = -1;
+    /// <summary>Paint mode: the GL texture of each painted material ("part label|material" → sRGB RGBA in its UV space), drawn over its color</summary>
+    public Dictionary<string, uint> PaintTextures { get; } = [];
     /// <summary>Strict mode found problems: nothing is drawn, as the game would show nothing</summary>
     public bool Suppressed { get; set; }
 
@@ -135,6 +137,8 @@ public sealed unsafe class ModelRenderer : IDisposable
             uniform bool uRegions;        // Edit tab: color regions with their own look
             uniform vec4 uRegion[8];      // per color mask channel: x opacity, y metal (-1 keeps), z gloss (-1 keeps)
             uniform int uHighlightSlot;   // -1, or the color region to highlight
+            uniform sampler2D uPaint;     // Paint mode: color (rgb, sRGB texture) and coverage (a) in the material's UV space
+            uniform bool uHasPaint;
             out vec4 o;
 
             // Key-light shadow with a soft 5x5 filter
@@ -248,6 +252,7 @@ public sealed unsafe class ModelRenderer : IDisposable
                 }
 
                 vec3 albedo = applyEdit(applyTint(texture(uAlbedo, vUv).rgb) * uBaseColor);     // sRGB textures arrive linear
+                if (uHasPaint) { vec4 pt = texture(uPaint, vUv); albedo = mix(albedo, pt.rgb, pt.a); }
                 if (uHighlight) albedo = mix(albedo, vec3(0.0, 0.55, 1.0), 0.65);
                 if (uHighlightSlot >= 0) albedo = mix(albedo, vec3(0.0, 0.55, 1.0), 0.65 * rw[uHighlightSlot]);
                 float metal = uMetal;
@@ -360,6 +365,7 @@ public sealed unsafe class ModelRenderer : IDisposable
         _uRegions = gl.GetUniformLocation(_prog, "uRegions");
         _uRegion = gl.GetUniformLocation(_prog, "uRegion");
         _uHighlightSlot = gl.GetUniformLocation(_prog, "uHighlightSlot");
+        _uHasPaint = gl.GetUniformLocation(_prog, "uHasPaint");
         gl.UseProgram(_prog);
         gl.Uniform1(gl.GetUniformLocation(_prog, "uAlbedo"), 0);
         gl.Uniform1(gl.GetUniformLocation(_prog, "uNormal"), 1);
@@ -368,6 +374,7 @@ public sealed unsafe class ModelRenderer : IDisposable
         gl.Uniform1(gl.GetUniformLocation(_prog, "uCmask2"), 4);
         gl.Uniform1(gl.GetUniformLocation(_prog, "uPalette"), 5);
         gl.Uniform1(gl.GetUniformLocation(_prog, "uShadowMap"), 6);
+        gl.Uniform1(gl.GetUniformLocation(_prog, "uPaint"), 7);
     }
 
     /// <summary>Swaps in a new model. Visibility toggles carry over by part label (they survive a reload).</summary>
@@ -717,6 +724,14 @@ public sealed unsafe class ModelRenderer : IDisposable
                 bool slotHighlight = Highlight == editKey && HighlightSlot is >= 0 and < 8;
                 _gl.Uniform1(_uHighlight, Highlight == editKey && !slotHighlight ? 1 : 0);
                 _gl.Uniform1(_uHighlightSlot, slotHighlight ? HighlightSlot : -1);
+                uint paintTex = 0;
+                bool painted = !shadowPass && PaintTextures.TryGetValue(editKey, out paintTex);
+                _gl.Uniform1(_uHasPaint, painted ? 1 : 0);
+                if (painted)
+                {
+                    _gl.ActiveTexture(TextureUnit.Texture7);
+                    _gl.BindTexture(TextureTarget.Texture2D, paintTex);
+                }
                 bool regions = edit is not null && edit.HasRegions && !wireframe;
                 _gl.Uniform1(_uRegions, regions ? 1 : 0);
                 if (regions)

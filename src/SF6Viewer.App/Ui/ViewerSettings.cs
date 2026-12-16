@@ -33,6 +33,8 @@ public sealed class ViewerSettings
     public int Tonemap { get; set; }
     public float PhysicsAmount { get; set; } = 1f;
     public float PhysicsGravityScale { get; set; } = 1f;
+    /// <summary>While the Edit tab is open, stand the model in its bind pose (T-pose) instead of playing the motion</summary>
+    public bool EditTPose { get; set; }
     /// <summary>Show no model when files have problems that commonly make the game show none (see CpuModel.Errors)</summary>
     public bool StrictMode { get; set; }
     /// <summary>Key-light yaw relative to the camera when the desktop pet was launched, so the pet is lit as the viewer looked</summary>

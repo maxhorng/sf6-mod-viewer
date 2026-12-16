@@ -20,33 +20,7 @@ public static class EraseBrush
     public static List<Hit> Pick(ModelRenderer model, Matrix4x4 viewProj, Vector2 mouse, Vector2 screen, float radius,
         float depthRange, bool clothesOnly, bool restore, Func<GpuPart, bool> canEdit, Func<GpuPart, CpuMaterial, bool>? locked = null)
     {
-        // A small depth buffer over the brush square (2 px cells): the nearest drawn surface at every spot, so the
-        // brush takes what is visible there (plus the depth range behind it), also on surfaces that curve away
-        const float Cell = 2f;
-        int size = Math.Max(1, (int)MathF.Ceiling(radius * 2 / Cell) + 1);
-        var origin = mouse - new Vector2(radius, radius);
-        var depth = new float[size * size];
-        Array.Fill(depth, float.MaxValue);
-        var projected = new List<(GpuPart part, Vector3[] scr, int[] triMat)>();
-
-        foreach (var part in model.Parts)
-        {
-            if (!part.Visible || part.Mesh is null) continue;
-            var (scr, triMat) = Projected(model, part, viewProj, screen);
-            projected.Add((part, scr, triMat));
-            var idx = part.Mesh.Indices;
-            for (int t = 0; t < idx.Length / 3; t++)
-            {
-                int d = triMat[t];
-                if (d < 0 || part.Erased.Contains(t)) continue;
-                var (_, _, mat, group) = part.Draws[d];
-                if (mat.Hidden || part.HiddenGroups.Contains(group)) continue;
-                var a = scr[idx[t * 3]]; var b = scr[idx[t * 3 + 1]]; var c = scr[idx[t * 3 + 2]];
-                if (a.Z <= 0 || b.Z <= 0 || c.Z <= 0) continue;
-                Rasterize(depth, size, origin, Cell, a, b, c);
-            }
-        }
-
+        var (depth, size, origin, projected) = DepthAround(model, viewProj, mouse, screen, radius);
         var hits = new List<Hit>();
         float r2 = radius * radius;
         foreach (var (part, scr, triMat) in projected)
@@ -76,8 +50,45 @@ public static class EraseBrush
         return hits;
     }
 
+    internal const float Cell = 2f;
+
+    /// <summary>
+    /// A small depth buffer over the brush square (<see cref="Cell"/> px cells): the nearest drawn surface at every spot, so
+    /// a brush takes what is visible there (plus a depth range behind it), also on surfaces that curve away. Also the
+    /// screen positions of every visible part's vertices.
+    /// </summary>
+    internal static (float[] depth, int size, Vector2 origin, List<(GpuPart part, Vector3[] scr, int[] triMat)> projected) DepthAround(
+        ModelRenderer model, Matrix4x4 viewProj, Vector2 mouse, Vector2 screen, float radius)
+    {
+        int size = Math.Max(1, (int)MathF.Ceiling(radius * 2 / Cell) + 1);
+        var origin = mouse - new Vector2(radius, radius);
+        var depth = new float[size * size];
+        Array.Fill(depth, float.MaxValue);
+        var projected = new List<(GpuPart part, Vector3[] scr, int[] triMat)>();
+
+        foreach (var part in model.Parts)
+        {
+            if (!part.Visible || part.Mesh is null) continue;
+            var (scr, triMat) = Projected(model, part, viewProj, screen);
+            projected.Add((part, scr, triMat));
+            var idx = part.Mesh.Indices;
+            for (int t = 0; t < idx.Length / 3; t++)
+            {
+                int d = triMat[t];
+                if (d < 0 || part.Erased.Contains(t)) continue;
+                var (_, _, mat, group) = part.Draws[d];
+                if (mat.Hidden || part.HiddenGroups.Contains(group)) continue;
+                var a = scr[idx[t * 3]]; var b = scr[idx[t * 3 + 1]]; var c = scr[idx[t * 3 + 2]];
+                if (a.Z <= 0 || b.Z <= 0 || c.Z <= 0) continue;
+                Rasterize(depth, size, origin, Cell, a, b, c);
+            }
+        }
+
+        return (depth, size, origin, projected);
+    }
+
     /// <summary>Writes the triangle's depth (clip w, interpolated on screen) into the cells whose centers it covers.</summary>
-    private static void Rasterize(float[] depth, int size, Vector2 origin, float cell, Vector3 a, Vector3 b, Vector3 c)
+    internal static void Rasterize(float[] depth, int size, Vector2 origin, float cell, Vector3 a, Vector3 b, Vector3 c)
     {
         float minX = MathF.Min(a.X, MathF.Min(b.X, c.X)), maxX = MathF.Max(a.X, MathF.Max(b.X, c.X));
         float minY = MathF.Min(a.Y, MathF.Min(b.Y, c.Y)), maxY = MathF.Max(a.Y, MathF.Max(b.Y, c.Y));
@@ -103,7 +114,7 @@ public static class EraseBrush
     }
 
     /// <summary>The nearest surface in the cells around a point (a few cells, so thin gaps between triangles don't count).</summary>
-    private static float NearestAround(float[] depth, int size, Vector2 origin, float cell, Vector3 p, int reach)
+    internal static float NearestAround(float[] depth, int size, Vector2 origin, float cell, Vector3 p, int reach)
     {
         int cx = (int)((p.X - origin.X) / cell), cy = (int)((p.Y - origin.Y) / cell);
         float best = float.MaxValue;
@@ -117,7 +128,7 @@ public static class EraseBrush
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<GpuPart, Cached> Cache = new();
     private sealed record Cached(Matrix4x4 ViewProj, Vector2 Screen, float PoseKey, Vector3[] Scr, int[] TriMat);
 
-    private static (Vector3[] scr, int[] triMat) Projected(ModelRenderer model, GpuPart part, Matrix4x4 viewProj, Vector2 screen)
+    internal static (Vector3[] scr, int[] triMat) Projected(ModelRenderer model, GpuPart part, Matrix4x4 viewProj, Vector2 screen)
     {
         float poseKey = 0;
         if (model.SkinMatrices(part) is { } skin)
@@ -175,7 +186,7 @@ public static class EraseBrush
         return result;
     }
 
-    private static Vector3? Barycentric(Vector2 p, Vector3 a, Vector3 b, Vector3 c)
+    internal static Vector3? Barycentric(Vector2 p, Vector3 a, Vector3 b, Vector3 c)
     {
         float d = (b.Y - c.Y) * (a.X - c.X) + (c.X - b.X) * (a.Y - c.Y);
         if (MathF.Abs(d) < 1e-9f) return null;
