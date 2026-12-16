@@ -74,12 +74,14 @@ Mod Editor (standalone button above Desktop Pet, or Edit tab):
   for a whole material or for each of its color regions.
 - Erase mode (Edit tab): rub out unwanted parts of the clothes with the mouse.
   "Lock" next to a material keeps the eraser off it.
+- Paint mode (Edit tab): airbrush color onto the clothes or skin.
 - Outfit Fusion (Fusion tab): combine body and clothing meshes from different
   mods, costumes or fighters, with seam-safe inflate, XYZ offset, one-click Auto Anti-Clipping,
   color preset baking, and chain / Havok cloth physics preservation.
   "Add pieces" adds only a mod's new pieces (a beard, pubic hair...) to the current costume.
 - Export for Fluffy Mod Manager ("Complete mod" or "Recolor only", folder or .pak).
   "Color N only" changes only one color number's preset.
+  Export to several slots at once; each mod's name ends in " C<n>".
 
 Updates: at startup the program asks GitHub whether a newer version exists
 (turn it off in the Tools tab). "Update now" downloads it from GitHub, checks
@@ -117,11 +119,13 @@ source code: https://github.com/maxhorng/sf6-mod-viewer
   可以整個材質一起改，也可以分顏色區域個別改。
 - 擦除模式（「編輯」分頁）：用滑鼠像橡皮擦一樣擦掉不要的衣服部分。
   材質旁的「鎖定」按鈕可以讓它不被擦掉。
+- 噴槍上色（「編輯」分頁）：用噴槍直接在衣服或皮膚上上色。
 - 服裝融合（「服裝融合」分頁）：將不同模組、服裝或角色的身體與衣服合併，
   支援無縫膨脹、XYZ 位移、一鍵防破圖、自動烘焙配色與保留 chain／Havok 布料物理。
   「加入部件」只把模組新增的部件（鬍子、陰毛……）加到目前的服裝。
 - 匯出成 Fluffy Mod Manager 模組（「完整模組」或「只有調色」，支援資料夾與 .pak）。
   「只改顏色 N」只會修改該顏色編號的預設檔。
+  可以一次匯出到多個槽位，模組名稱後面會加上「 C<n>」。
 
 更新：程式啟動時會到 GitHub 檢查有沒有新版本（可以在「工具」分頁關掉）。
 按「立即更新」會從 GitHub 下載、核對 SHA-256 後替換程式並重新啟動，設定都會保留。
