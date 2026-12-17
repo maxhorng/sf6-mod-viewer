@@ -68,7 +68,7 @@ lists every motion: play one in a loop, or hold one frame as a fixed pose.
 taunts and win poses on this one.
 
 Mod Editor (standalone button above Desktop Pet, or Edit tab):
-- Import a mod .zip or folder without installing it (with part filters for
+- Import a mod (.zip, .rar, .7z) or folder without installing it (with part filters for
   Body/Clothes, Hair, Head, and Color presets), or edit a vanilla costume.
 - Edit colors, metal, gloss, skin shine and sweat, and opacity (see-through or 0% hidden),
   for a whole material or for each of its color regions.
@@ -113,7 +113,7 @@ source code: https://github.com/maxhorng/sf6-mod-viewer
 選單裡的「其他角色的招式…」可以讓桌寵做其他角色的必殺技、超必殺技、挑釁和勝利姿勢。
 
 模組編輯器（左下獨立「模組編輯器」按鈕，或「編輯」分頁）：
-- 不用安裝就能匯入模組 .zip 或資料夾（支援身體／衣服、頭髮、頭部、配色預設分件篩選），
+- 不用安裝就能匯入模組（.zip、.rar、.7z）或資料夾（支援身體／衣服、頭髮、頭部、配色預設分件篩選），
   也可以直接編輯原版服裝。
 - 調整顏色、金屬感、光澤、肌膚油光和汗水，以及不透明度（半透明，0% 隱形），
   可以整個材質一起改，也可以分顏色區域個別改。

@@ -29,6 +29,7 @@ public sealed partial class ViewerApp
     private int _fusionBCharacter = -1;        // fighter Source B's clothes come from (defaults to the current fighter)
     private Dictionary<string, BoneFit> _fusionBoneFits = new(StringComparer.OrdinalIgnoreCase);
     private string? _fusionFitBone;
+    private bool _fusionMatchSkin = true;      // cross-fighter: Source B's skin takes this fighter's skin tone
     private bool _fusionFollowBody = true;     // cross-fighter: clothes on the skin take the new body's skin weights
     private int _fusionBColor = 1;             // color preset number to read Source B clothes' colors from
     private List<int> _fusionBColors = [];
@@ -193,14 +194,14 @@ public sealed partial class ViewerApp
             string root = path;
             if (File.Exists(path))
             {
-                if (!path.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
+                if (!ModArchive.IsArchive(path))
                 {
-                    _fusionError = Loc.T("Only .zip mods (or an unpacked folder) can be imported");
+                    _fusionError = Loc.T("Only .zip, .rar or .7z mods (or an unpacked folder) can be imported");
                     return;
                 }
                 root = Path.Combine(AppContext.BaseDirectory, "imported_fusion", SafeName(Path.GetFileNameWithoutExtension(path)));
                 if (Directory.Exists(root)) Directory.Delete(root, true);
-                ZipFile.ExtractToDirectory(path, root);
+                ModArchive.Extract(path, root);
             }
             var options = Directory.EnumerateDirectories(root, "*", SearchOption.AllDirectories).Prepend(root)
                 .Where(d => !Path.GetFileName(d).Equals("natives", StringComparison.OrdinalIgnoreCase)
@@ -331,10 +332,11 @@ public sealed partial class ViewerApp
         int bColor = _fusionBColor;
         var physMode = _fusionPhysicsMode;
         bool followBody = _fusionFollowBody;
+        bool matchSkin = _fusionMatchSkin;
         var fits = _fusionBoneFits.Where(kv => !kv.Value.IsDefault)
             .ToDictionary(kv => kv.Key, kv => new BoneFit { OffsetMm = kv.Value.OffsetMm, Scale = kv.Value.Scale }, StringComparer.OrdinalIgnoreCase);
 
-        _fusionBuildTask = Task.Run(() => OutfitFusion.Build(baseVfs, srcBVfs, ch, co, partA, partB, entries, bColor, physMode, fits, followBody));
+        _fusionBuildTask = Task.Run(() => OutfitFusion.Build(baseVfs, srcBVfs, ch, co, partA, partB, entries, bColor, physMode, fits, followBody, matchSkin));
     }
 
     private string FusionVanillaLabel(int bCh, int bCo) => bCh == _settings.LastCharacter
@@ -364,6 +366,9 @@ public sealed partial class ViewerApp
         if (ImGui.Checkbox(Loc.T("Follow the body's skin weights") + "##fitfollow", ref _fusionFollowBody))
             TriggerFusionRebuild();
         Theme.HelpTip(Loc.T("Clothes lying on the skin bend with this fighter's own body (its buttock, chest and shoulder helper bones) instead of the other fighter's weights. Skirts, ribbons and other physics parts keep their own bones."));
+        if (ImGui.Checkbox(Loc.F("Skin tone like {0}'s", Loc.Fighter(_settings.LastCharacter)) + "##fitskin", ref _fusionMatchSkin))
+            TriggerFusionRebuild();
+        Theme.HelpTip(Loc.T("When Source B's body (its skin) is used, its skin color maps are shifted to this fighter's skin tone, so the body matches the head. The export uses the shifted maps, so it looks the same in game."));
 
         var subs = new List<int>();
         var infoB = _fusionPartB.Materials.ToDictionary(m => m.MaterialIndex);
@@ -375,7 +380,12 @@ public sealed partial class ViewerApp
             _fusionFitBone = bones[0].Name;
 
         string BoneLabel((string Name, int Vertices, bool Shared) b) =>
-            $"{b.Name}  ({b.Vertices:N0}){(b.Shared ? "" : " " + Loc.T("[follows parent]"))}{(_fusionBoneFits.TryGetValue(b.Name, out var f) && !f.IsDefault ? " *" : "")}";
+            $"{b.Name}{BoneHint(b.Name)}  ({b.Vertices:N0}){(b.Shared ? "" : " " + Loc.T("[follows parent]"))}{(_fusionBoneFits.TryGetValue(b.Name, out var f) && !f.IsDefault ? " *" : "")}";
+        // What a few helper bones shape: the chest's size is the Lung bones, not Chest (the whole upper body)
+        static string BoneHint(string name) =>
+            name.Contains("Lung", StringComparison.OrdinalIgnoreCase) ? " - " + Loc.T("chest / bust size")
+            : name.EndsWith("Chest", StringComparison.OrdinalIgnoreCase) ? " - " + Loc.T("whole upper body")
+            : "";
 
         Theme.Row(Loc.T("Bone"), 96);
         ImGui.SetNextItemWidth(-1);
@@ -387,7 +397,7 @@ public sealed partial class ViewerApp
                     _fusionFitBone = b.Name;
             ImGui.EndCombo();
         }
-        Theme.HelpTip(Loc.T("Bones the selected clothes are skinned to, most vertices first. * = adjusted."));
+        Theme.HelpTip(Loc.T("Bones the selected clothes are skinned to, most vertices first. * = adjusted. For the chest's size use the Lung bones; Chest moves the whole upper body."));
 
         if (!_fusionBoneFits.TryGetValue(_fusionFitBone, out var fit))
             _fusionBoneFits[_fusionFitBone] = fit = new BoneFit();
@@ -453,8 +463,8 @@ public sealed partial class ViewerApp
         Theme.HelpTip(Loc.T("Loads the game's original unmodded clothes from official .pak files so you can layer them over your Mod 1 body."));
 
         float half = ImGui.GetContentRegionAvail().X * 0.5f - 4;
-        if (ImGui.Button(Loc.T("Import 2nd mod (.zip)...") + "##fuszip", new Vector2(half, 0)))
-        { _fusionAddPieces = false; _fusionBPick = Dialogs.PickFile(Loc.T("Import second mod"), "Mod (*.zip)|*.zip"); }
+        if (ImGui.Button(Loc.T("Import 2nd mod (.zip / .rar)...") + "##fuszip", new Vector2(half, 0)))
+        { _fusionAddPieces = false; _fusionBPick = Dialogs.PickFile(Loc.T("Import second mod"), ModArchive.Filter); }
         ImGui.SameLine();
         if (ImGui.Button(Loc.T("Import 2nd folder...") + "##fusdir", new Vector2(-1, 0)))
         { _fusionAddPieces = false; _fusionBPick = Dialogs.PickFolder(Loc.T("Import second mod"), null); }
@@ -642,12 +652,12 @@ public sealed partial class ViewerApp
         ImGui.TextColored(Theme.TextDim, Loc.T("Add only some pieces of another mod to this costume (a beard, pubic hair...):"));
         ImGui.PopTextWrapPos();
         float half = ImGui.GetContentRegionAvail().X * 0.5f - 4;
-        bool zip = ImGui.Button(Loc.T("Add pieces (.zip)...") + $"##{id}apz", new Vector2(half, 0));
+        bool zip = ImGui.Button(Loc.T("Add pieces (.zip / .rar)...") + $"##{id}apz", new Vector2(half, 0));
         ImGui.SameLine();
         bool dir = ImGui.Button(Loc.T("Add pieces (folder)...") + $"##{id}apd", new Vector2(-1, 0));
         if (!zip && !dir) return;
         _fusionAddPieces = true;
-        _fusionBPick = zip ? Dialogs.PickFile(Loc.T("Add pieces from a mod"), "Mod (*.zip)|*.zip") : Dialogs.PickFolder(Loc.T("Add pieces from a mod"), null);
+        _fusionBPick = zip ? Dialogs.PickFile(Loc.T("Add pieces from a mod"), ModArchive.Filter) : Dialogs.PickFolder(Loc.T("Add pieces from a mod"), null);
         if (id == "mod") _pendingTab = "fusion";
     }
 

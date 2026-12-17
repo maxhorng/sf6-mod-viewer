@@ -74,12 +74,12 @@ public sealed partial class ViewerApp
 
         ImGui.SeparatorText(Loc.T("1. Import a mod (optional)"));
         ImGui.PushTextWrapPos(0);
-        ImGui.TextColored(Theme.TextDim, Loc.T("See a mod without installing it: a .zip from Nexus, or a mod folder. Without an import, the editor shows the game as installed (your Fluffy mods included)."));
+        ImGui.TextColored(Theme.TextDim, Loc.T("See a mod without installing it: a .zip, .rar or .7z from Nexus, or a mod folder. Without an import, the editor shows the game as installed (your Fluffy mods included)."));
         ImGui.PopTextWrapPos();
         ImGui.BeginDisabled(Exporting || _importPick is not null);
         float half = ImGui.GetContentRegionAvail().X * 0.5f - 4;
-        if (ImGui.Button(Loc.T("Import .zip...") + "##impzip", new Vector2(half, 0)))
-            _importPick = Dialogs.PickFile(Loc.T("Import a mod"), "Mod (*.zip)|*.zip");
+        if (ImGui.Button(Loc.T("Import .zip / .rar...") + "##impzip", new Vector2(half, 0)))
+            _importPick = Dialogs.PickFile(Loc.T("Import a mod"), ModArchive.Filter);
         ImGui.SameLine();
         if (ImGui.Button(Loc.T("Import folder...") + "##impdir", new Vector2(-1, 0)))
             _importPick = Dialogs.PickFolder(Loc.T("Import a mod"), null);
@@ -407,10 +407,10 @@ public sealed partial class ViewerApp
             string root = path;
             if (File.Exists(path))
             {
-                if (!path.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)) { _status = Loc.T("Only .zip mods (or an unpacked folder) can be imported"); return; }
+                if (!ModArchive.IsArchive(path)) { _status = Loc.T("Only .zip, .rar or .7z mods (or an unpacked folder) can be imported"); return; }
                 root = Path.Combine(AppContext.BaseDirectory, "imported", SafeName(Path.GetFileNameWithoutExtension(path)));
                 if (Directory.Exists(root)) Directory.Delete(root, true);
-                ZipFile.ExtractToDirectory(path, root);
+                ModArchive.Extract(path, root);
             }
             // Mod options: folders with a natives/ folder or .pak files (a mod may hold several, Fluffy shows them as choices)
             var options = Directory.EnumerateDirectories(root, "*", SearchOption.AllDirectories).Prepend(root)

@@ -6,7 +6,9 @@ namespace SF6Viewer.App.Editing;
 /// <summary>
 /// Erase mode's removed triangles per costume and part: "esf016_003[@mod]" → ("01 Body" → mesh fingerprint + triangles).
 /// Kept in erase_edits.json next to the program. A part's triangles only apply while its mesh is the same one (the
-/// fingerprint), so a changed mod or a rebuilt fusion never gets holes in the wrong places.
+/// fingerprint). On another build of the same costume (a fusion rebuilt after a piece was turned on or off, or with the
+/// body's skin weights) the triangles are found again per material: each material's own triangles keep their order, so a
+/// material with the same triangle count gets the same holes. A material that changed shape gets none.
 /// </summary>
 public sealed class EraseStore
 {
@@ -14,6 +16,30 @@ public sealed class EraseStore
     {
         public string Mesh { get; set; } = "";
         public List<int> Triangles { get; set; } = [];
+        /// <summary>The same triangles per material ("name#n": the n-th submesh of that material): triangle count and the
+        /// erased ones counted from the material's first triangle</summary>
+        public Dictionary<string, MaterialErase>? ByMaterial { get; set; }
+    }
+
+    public sealed class MaterialErase
+    {
+        public int Count { get; set; }
+        public List<int> Triangles { get; set; } = [];
+    }
+
+    /// <summary>The mesh's submeshes as ("material#n", first triangle, triangle count)</summary>
+    private static List<(string key, int first, int count)> Groups(MeshData m)
+    {
+        var list = new List<(string, int, int)>();
+        var seen = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (var s in m.SubMeshes)
+        {
+            string name = s.MaterialIndex >= 0 && s.MaterialIndex < m.MaterialNames.Count ? m.MaterialNames[s.MaterialIndex] : $"material_{s.MaterialIndex}";
+            int n = seen.GetValueOrDefault(name);
+            seen[name] = n + 1;
+            list.Add(($"{name}#{n}", s.IndexStart / 3, s.IndexCount / 3));
+        }
+        return list;
     }
 
     private static string FilePath => Environment.GetEnvironmentVariable("SF6_ERASE_FILE") ?? Path.Combine(AppContext.BaseDirectory, "erase_edits.json");   // env: tests
@@ -43,18 +69,56 @@ public sealed class EraseStore
         return h.ToString("x16");
     }
 
-    /// <summary>The part's erased triangles, when they were made on this same mesh.</summary>
-    public IReadOnlyList<int>? Get(string costumeKey, string part, string meshFingerprint) =>
-        _all.TryGetValue(costumeKey, out var parts) && parts.TryGetValue(part, out var e) && e.Mesh == meshFingerprint ? e.Triangles : null;
+    /// <summary>The part's erased triangles: as saved on this same mesh, else found again per material (another build of it).</summary>
+    public IReadOnlyList<int>? Get(string costumeKey, string part, MeshData mesh)
+    {
+        if (!_all.TryGetValue(costumeKey, out var parts) || !parts.TryGetValue(part, out var e)) return null;
+        if (e.Mesh == Fingerprint(mesh)) return e.Triangles;
+        if (e.ByMaterial is null) return null;
+        var list = new List<int>();
+        foreach (var (key, first, count) in Groups(mesh))
+            if (e.ByMaterial.TryGetValue(key, out var me) && me.Count == count)
+                foreach (int t in me.Triangles) if (t < count) list.Add(first + t);
+        return list;
+    }
 
-    public void Set(string costumeKey, string part, string meshFingerprint, IEnumerable<int> triangles)
+    public void Set(string costumeKey, string part, MeshData mesh, IEnumerable<int> triangles)
     {
         var list = triangles.Order().ToList();
         if (!_all.TryGetValue(costumeKey, out var parts)) _all[costumeKey] = parts = [];
         if (list.Count == 0) parts.Remove(part);
-        else parts[part] = new PartErase { Mesh = meshFingerprint, Triangles = list };
+        else
+        {
+            var byMat = new Dictionary<string, MaterialErase>(StringComparer.Ordinal);
+            var groups = Groups(mesh);
+            foreach (int t in list)
+                foreach (var (key, first, count) in groups)
+                    if (t >= first && t < first + count)
+                    {
+                        if (!byMat.TryGetValue(key, out var me)) byMat[key] = me = new MaterialErase { Count = count };
+                        me.Triangles.Add(t - first);
+                        break;
+                    }
+            parts[part] = new PartErase { Mesh = Fingerprint(mesh), Triangles = list, ByMaterial = byMat };
+        }
         if (parts.Count == 0) _all.Remove(costumeKey);
         _dirty = true;
+    }
+
+    /// <summary>Another build of the costume (its fingerprint changed): it gets the erased triangles of the build before,
+    /// found again per material when it loads. The newest build's state always wins, also when that is nothing erased.</summary>
+    public void Carry(string fromCostumeKey, string toCostumeKey)
+    {
+        if (fromCostumeKey == toCostumeKey) return;
+        if (_all.TryGetValue(fromCostumeKey, out var parts))
+            _all[toCostumeKey] = parts.ToDictionary(kv => kv.Key, kv => new PartErase
+            {
+                Mesh = kv.Value.Mesh, Triangles = [.. kv.Value.Triangles],
+                ByMaterial = kv.Value.ByMaterial?.ToDictionary(m => m.Key, m => new MaterialErase { Count = m.Value.Count, Triangles = [.. m.Value.Triangles] }),
+            });
+        else if (!_all.Remove(toCostumeKey)) return;
+        _dirty = true;
+        SaveIfChanged();
     }
 
     // ------------------------------------------------------------------ locked materials

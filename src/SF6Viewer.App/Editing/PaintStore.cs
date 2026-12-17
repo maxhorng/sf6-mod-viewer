@@ -85,7 +85,7 @@ public sealed class PaintStore
 
     public PaintLayer? Get(string costumeKey, string materialKey, string meshFingerprint)
     {
-        if (!_all.TryGetValue(costumeKey, out var mats) || !mats.TryGetValue(materialKey, out var e) || e.Mesh != meshFingerprint) return null;
+        if (!_all.TryGetValue(costumeKey, out var mats) || !mats.TryGetValue(materialKey, out var e) || e.Mesh.Length > 0 && e.Mesh != meshFingerprint) return null;
         try
         {
             using var fs = System.IO.File.OpenRead(Path.Combine(Folder, e.File));
@@ -125,6 +125,34 @@ public sealed class PaintStore
                 mats[materialKey] = new Entry { Mesh = meshFingerprint, File = file, Size = layer.Size };
             }
             if (mats.Count == 0) _all.Remove(costumeKey);
+            var itmp = IndexPath + ".tmp";
+            System.IO.File.WriteAllText(itmp, JsonSerializer.Serialize(_all));
+            System.IO.File.Move(itmp, IndexPath, overwrite: true);
+        }
+        catch { }
+    }
+
+    /// <summary>Another build of the costume (a fusion rebuilt): it gets the paint of the build before. The paint is on the
+    /// materials' UVs, which a rebuild doesn't change, so it applies to whatever mesh loads next (saved again on its next stroke).</summary>
+    public void Carry(string fromCostumeKey, string toCostumeKey)
+    {
+        if (fromCostumeKey == toCostumeKey) return;
+        try
+        {
+            Directory.CreateDirectory(Folder);
+            if (_all.Remove(toCostumeKey, out var old))
+                foreach (var e in old.Values) try { System.IO.File.Delete(Path.Combine(Folder, e.File)); } catch { }
+            if (_all.TryGetValue(fromCostumeKey, out var mats))
+            {
+                var copy = new Dictionary<string, Entry>();
+                foreach (var (key, e) in mats)
+                {
+                    string file = FileName(toCostumeKey, key);
+                    System.IO.File.Copy(Path.Combine(Folder, e.File), Path.Combine(Folder, file), overwrite: true);
+                    copy[key] = new Entry { Mesh = "", File = file, Size = e.Size };
+                }
+                _all[toCostumeKey] = copy;
+            }
             var itmp = IndexPath + ".tmp";
             System.IO.File.WriteAllText(itmp, JsonSerializer.Serialize(_all));
             System.IO.File.Move(itmp, IndexPath, overwrite: true);

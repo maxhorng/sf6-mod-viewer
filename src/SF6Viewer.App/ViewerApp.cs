@@ -203,7 +203,11 @@ public sealed partial class ViewerApp : IDisposable
     private void CarryEdits(string? oldModId)
     {
         var (ch, co) = (_settings.LastCharacter, _settings.LastCostume);
-        if (oldModId == _activeModId || !_edits.HasEdits(ch, co, oldModId) || _edits.HasEdits(ch, co, _activeModId)) return;
+        if (oldModId == _activeModId) return;
+        // Erased triangles and paint: the newest build's, found again on the new meshes (per material)
+        _erase.Carry(MaterialEditStore.CostumeKey(ch, co, oldModId), MaterialEditStore.CostumeKey(ch, co, _activeModId));
+        _paintStore.Carry(MaterialEditStore.CostumeKey(ch, co, oldModId), MaterialEditStore.CostumeKey(ch, co, _activeModId));
+        if (!_edits.HasEdits(ch, co, oldModId) || _edits.HasEdits(ch, co, _activeModId)) return;
         _edits.CopyCostumeEdits(ch, co, oldModId, _activeModId);
         _edits.MarkChanged();
     }

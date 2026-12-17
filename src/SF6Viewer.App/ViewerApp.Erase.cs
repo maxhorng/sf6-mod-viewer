@@ -53,7 +53,7 @@ public sealed partial class ViewerApp
         foreach (var p in _model.Parts)
         {
             if (!CanErase(p)) continue;
-            var tris = _erase.Get(EraseCostumeKey, p.Label, EraseStore.Fingerprint(p.Mesh));
+            var tris = _erase.Get(EraseCostumeKey, p.Label, p.Mesh);
             if (tris is null || tris.Count == 0) continue;
             p.Erased = [.. tris];
             _model.UploadErased(p);
@@ -86,7 +86,7 @@ public sealed partial class ViewerApp
 
     private void SaveErase(GpuPart p)
     {
-        _erase.Set(EraseCostumeKey, p.Label, EraseStore.Fingerprint(p.Mesh), p.Erased);
+        _erase.Set(EraseCostumeKey, p.Label, p.Mesh, p.Erased);
         _erase.SaveIfChanged();
     }
 

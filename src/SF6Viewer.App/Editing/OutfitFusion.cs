@@ -7,6 +7,7 @@ using SF6Viewer.Formats.Mesh;
 using SF6Viewer.Formats.Physics;
 using SF6Viewer.Formats.Rsz;
 using SF6Viewer.Formats.Vfs;
+using SF6Viewer.Formats.Tex;
 
 namespace SF6Viewer.App.Editing;
 
@@ -306,7 +307,8 @@ public static class OutfitFusion
         int sourceBColor = 1,
         FusionPhysicsMode physicsMode = FusionPhysicsMode.AutoFollowClothes,
         IReadOnlyDictionary<string, BoneFit>? boneFits = null,
-        bool followBodyWeights = true)
+        bool followBodyWeights = true,
+        bool matchSkinTone = true)
     {
         var warnings = new List<string>();
         bool crossCharacter = sourceB.Character != character;
@@ -437,6 +439,20 @@ public static class OutfitFusion
         var relocatedB = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         int totalPushed = 0;
 
+        // Another fighter's body: its skin color maps are shifted to this fighter's skin tone (per color channel, measured
+        // over each one's skin), so the new body matches the head in game as well as in the preview
+        Vector3? skinGain = null;
+        if (matchSkinTone && crossCharacter && included.Any(e => e.IsSecondary && e.IsSkin))
+        {
+            var toneA = SkinTone(baseVfs, sourceA, infoA, sourceA.Materials.Where(m => m.IsSkin).Select(m => m.Name), rawA);
+            var toneB = SkinTone(sourceBVfs, sourceB, infoB, included.Where(e => e.IsSecondary && e.IsSkin).Select(e => e.SourceName), rawB);
+            if (toneA is { } ta && toneB is { } tb && tb.X > 1e-4f && tb.Y > 1e-4f && tb.Z > 1e-4f)
+                skinGain = Vector3.Clamp(ta / tb, new Vector3(0.25f), new Vector3(4f));
+        }
+        // The skin tone itself is mostly the skin color of the color preset (slot 0 of the body and face, e.g. Elena's
+        // dark brown, Chun-Li's neutral): Source B's skin takes this fighter's
+        (Vector3 color, float rate)? skinTint = matchSkinTone && crossCharacter ? SkinTint(aPreset, sourceA, rawA) : null;
+
         foreach (var entry in included)
         {
             var srcPart = entry.IsSecondary ? sourceB : sourceA;
@@ -487,6 +503,8 @@ public static class OutfitFusion
                 if (!targetPresetCoversIt)
                     BakePresetColorsIntoMdf(cloned, entry.SourceName, sourceB.PartNumber, bPreset, bBasePreset);
             }
+            if (entry.IsSecondary && entry.IsSkin && skinTint is { } st)
+                WriteSkinSlot(cloned, st.color, st.rate);
 
             // Isolate any Source B texture that differs from Source A
             if (entry.IsSecondary)
@@ -496,7 +514,9 @@ public static class OutfitFusion
                     if (string.IsNullOrEmpty(tex.Path) || tex.Path.StartsWith("systems/", StringComparison.OrdinalIgnoreCase))
                         continue;
 
-                    if (relocatedB.TryGetValue(tex.Path, out var existingPath))
+                    bool toneThis = skinGain is not null && entry.IsSkin && ModelLoader.AlbedoTypes.Contains(tex.Type, StringComparer.OrdinalIgnoreCase);
+                    string cacheKey = toneThis ? tex.Path + "|skintone" : tex.Path;
+                    if (relocatedB.TryGetValue(cacheKey, out var existingPath))
                     {
                         tex.Path = existingPath;
                         continue;
@@ -512,7 +532,7 @@ public static class OutfitFusion
                         || !string.Equals(locA.Container, locB.Container, StringComparison.OrdinalIgnoreCase)
                         || !string.Equals(locA.Path, locB.Path, StringComparison.OrdinalIgnoreCase);
 
-                    if (!needsIsolate) continue;
+                    if (!needsIsolate && !toneThis) continue;
 
                     var texBytes = sourceBVfs.ReadFile(locB.Path);
                     if (texBytes is null) continue;
@@ -522,13 +542,14 @@ public static class OutfitFusion
 
                     string ver = Sf6Paths.TexVersions.FirstOrDefault(v => locB.Path.EndsWith("." + v, StringComparison.OrdinalIgnoreCase))
                                  ?? Sf6Paths.TexVersions[0];
-                    string stem = Path.GetFileNameWithoutExtension(tex.Path.Replace('\\', '/'));
-                    uint hash = Fnv1a(tex.Path.ToLowerInvariant());
+                    if (toneThis && ShiftTone(texBytes, skinGain!.Value) is { } toned) texBytes = toned;
+                    string stem = Path.GetFileNameWithoutExtension(tex.Path.Replace('\\', '/')) + (toneThis ? "_tone" : "");
+                    uint hash = Fnv1a(cacheKey.ToLowerInvariant());
                     string newRes = $"product/model/esf/esf{character:000}/{costume:000}/mvfusion/{stem}_{hash:x8}.tex".ToLowerInvariant();
                     string newVPath = $"natives/stm/{newRes}.{ver}";
 
                     memoryFiles[newVPath] = texBytes;
-                    relocatedB[tex.Path] = newRes;
+                    relocatedB[cacheKey] = newRes;
                     tex.Path = newRes;
                 }
             }
@@ -634,6 +655,128 @@ public static class OutfitFusion
             if (hasRate)
                 BinaryPrimitives.WriteSingleLittleEndian(mat.PropertyBuffer.AsSpan(rateProp!.DataOffset), weight);
         }
+    }
+
+    /// <summary>Average linear color of the named skin materials as drawn (color map times BaseColor), weighted by the
+    /// UV area of their triangles: the color map is read at each triangle's center</summary>
+    private static Vector3? SkinTone(GameFileSystem vfs, FusionSourcePart part, Dictionary<int, FusionMaterialInfo> info,
+        IEnumerable<string> materialNames, Dictionary<string, MdfRawMaterial> raw)
+    {
+        var names = new HashSet<string>(materialNames, StringComparer.OrdinalIgnoreCase);
+        var sum = Vector3.Zero;
+        double weight = 0;
+        var texCache = new Dictionary<string, (byte[] px, int w, int h)?>(StringComparer.OrdinalIgnoreCase);
+        var mesh = part.Mesh;
+        foreach (var mi in info.Values.Where(m => names.Contains(m.Name)))
+        {
+            if (!raw.TryGetValue(mi.Name, out var rm)) continue;
+            var albedo = rm.Textures.FirstOrDefault(x => ModelLoader.AlbedoTypes.Contains(x.Type, StringComparer.OrdinalIgnoreCase))?.Path;
+            if (string.IsNullOrEmpty(albedo) || albedo.StartsWith("systems/", StringComparison.OrdinalIgnoreCase)) continue;
+            if (!texCache.TryGetValue(albedo, out var tex))
+            {
+                tex = null;
+                if (Sf6Paths.ResolveTexture(vfs, albedo) is { } loc && vfs.ReadFile(loc.Path) is { } bytes)
+                    try { var tf = TexFile.Parse(bytes); tex = (TexDecoder.DecodeRgba32(tf), tf.Width, tf.Height); } catch { }
+                texCache[albedo] = tex;
+            }
+            if (tex is not { } tx) continue;
+            var bc = RawVec3(rm, "BaseColor") ?? Vector3.One;
+            foreach (int si in mi.SubMeshIndices)
+            {
+                var sm = mesh.SubMeshes[si];
+                for (int i = sm.IndexStart; i + 2 < sm.IndexStart + sm.IndexCount; i += 3)
+                {
+                    int a = (int)mesh.Indices[i], b = (int)mesh.Indices[i + 1], c = (int)mesh.Indices[i + 2];
+                    float ua = mesh.Uv0[a * 2], va = mesh.Uv0[a * 2 + 1], ub = mesh.Uv0[b * 2], vb = mesh.Uv0[b * 2 + 1], uc = mesh.Uv0[c * 2], vc = mesh.Uv0[c * 2 + 1];
+                    float area = MathF.Abs((ub - ua) * (vc - va) - (uc - ua) * (vb - va)) * 0.5f;
+                    if (area <= 0) continue;
+                    float u = (ua + ub + uc) / 3f, v = (va + vb + vc) / 3f;
+                    u -= MathF.Floor(u); v -= MathF.Floor(v);
+                    int x = Math.Min((int)(u * tx.w), tx.w - 1), y = Math.Min((int)(v * tx.h), tx.h - 1), p = (y * tx.w + x) * 4;
+                    var lin = new Vector3(SrgbToLinear(tx.px[p]), SrgbToLinear(tx.px[p + 1]), SrgbToLinear(tx.px[p + 2]));
+                    sum += lin * bc * area;
+                    weight += area;
+                }
+            }
+        }
+        return weight > 0 ? sum / (float)weight : null;
+    }
+
+    /// <summary>This fighter's skin color as the game shows it on the body: the preset's body skin slot, else the face's,
+    /// else the body material's own CustomizeColor_0 (pure white is a mod placeholder: neutral)</summary>
+    private static (Vector3 color, float rate) SkinTint(CostumeColorPreset? preset, FusionSourcePart sourceA, Dictionary<string, MdfRawMaterial> rawA)
+    {
+        foreach (var name in sourceA.Materials.Where(m => m.IsSkin).Select(m => m.Name))
+            if (preset?.Find(sourceA.PartNumber, name) is { } s && s[0].Enabled && s[0].Weight > 0)
+                return (ModelLoader.ToLinear(s[0].Color), s[0].Weight);
+        if (preset?.Find(0, "esf_Head00") is { } h && h[0].Enabled && h[0].Weight > 0)
+            return (ModelLoader.ToLinear(h[0].Color), h[0].Weight);
+        foreach (var name in sourceA.Materials.Where(m => m.IsSkin).Select(m => m.Name))
+            if (rawA.TryGetValue(name, out var rm) && RawVec3(rm, "CustomizeColor_0") is { } c && !(c.X > 0.99f && c.Y > 0.99f && c.Z > 0.99f))
+                return (c, RawFloat(rm, "CustomizeColor_0_BlendRate") ?? 1f);
+        return (new Vector3(0.5f), 1f);
+    }
+
+    private static void WriteSkinSlot(MdfRawMaterial m, Vector3 color, float rate)
+    {
+        var p = m.Properties.FirstOrDefault(x => x.Name.Equals("CustomizeColor_0", StringComparison.OrdinalIgnoreCase));
+        if (p is null || p.ParamCount < 3 || p.DataOffset < 0 || p.DataOffset + 12 > m.PropertyBuffer.Length) return;
+        var s = m.PropertyBuffer.AsSpan(p.DataOffset);
+        BinaryPrimitives.WriteSingleLittleEndian(s, color.X);
+        BinaryPrimitives.WriteSingleLittleEndian(s[4..], color.Y);
+        BinaryPrimitives.WriteSingleLittleEndian(s[8..], color.Z);
+        var r = m.Properties.FirstOrDefault(x => x.Name.Equals("CustomizeColor_0_BlendRate", StringComparison.OrdinalIgnoreCase));
+        if (r is not null && r.ParamCount >= 1 && r.DataOffset >= 0 && r.DataOffset + 4 <= m.PropertyBuffer.Length)
+            BinaryPrimitives.WriteSingleLittleEndian(m.PropertyBuffer.AsSpan(r.DataOffset), rate);
+    }
+
+    private static float? RawFloat(MdfRawMaterial m, string name)
+    {
+        var p = m.Properties.FirstOrDefault(x => x.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
+        return p is null || p.ParamCount < 1 || p.DataOffset < 0 || p.DataOffset + 4 > m.PropertyBuffer.Length ? null
+            : BinaryPrimitives.ReadSingleLittleEndian(m.PropertyBuffer.AsSpan(p.DataOffset));
+    }
+
+    private static Vector3? RawVec3(MdfRawMaterial m, string name)
+    {
+        var p = m.Properties.FirstOrDefault(x => x.Name.Equals(name, StringComparison.OrdinalIgnoreCase));
+        if (p is null || p.ParamCount < 3 || p.DataOffset < 0 || p.DataOffset + 12 > m.PropertyBuffer.Length) return null;
+        var s = m.PropertyBuffer.AsSpan(p.DataOffset);
+        return new Vector3(BinaryPrimitives.ReadSingleLittleEndian(s), BinaryPrimitives.ReadSingleLittleEndian(s[4..]), BinaryPrimitives.ReadSingleLittleEndian(s[8..]));
+    }
+
+    private static float SrgbToLinear(byte c)
+    {
+        float s = c / 255f;
+        return s <= 0.04045f ? s / 12.92f : MathF.Pow((s + 0.055f) / 1.055f, 2.4f);
+    }
+
+    private static byte LinearToSrgb(float l)
+    {
+        l = Math.Clamp(l, 0f, 1f);
+        float s = l <= 0.0031308f ? l * 12.92f : 1.055f * MathF.Pow(l, 1f / 2.4f) - 0.055f;
+        return (byte)Math.Clamp((int)MathF.Round(s * 255f), 0, 255);
+    }
+
+    /// <summary>The color map with each color channel scaled (in linear color) by <paramref name="gain"/>; alpha (the
+    /// "dielectric" metal mask) as it was. Null when the texture can't be read.</summary>
+    private static byte[]? ShiftTone(byte[] texBytes, Vector3 gain)
+    {
+        try
+        {
+            var tf = TexFile.Parse(texBytes);
+            var px = TexDecoder.DecodeRgba32(tf);
+            var lut = new byte[3][];
+            for (int ch = 0; ch < 3; ch++)
+            {
+                float g = ch == 0 ? gain.X : ch == 1 ? gain.Y : gain.Z;
+                lut[ch] = new byte[256];
+                for (int i = 0; i < 256; i++) lut[ch][i] = LinearToSrgb(SrgbToLinear((byte)i) * g);
+            }
+            for (int i = 0; i < px.Length; i += 4) { px[i] = lut[0][px[i]]; px[i + 1] = lut[1][px[i + 1]]; px[i + 2] = lut[2][px[i + 2]]; }
+            return TexWriter.WriteBc7(texBytes, px, tf.Width, tf.Height, srgb: true);
+        }
+        catch { return null; }
     }
 
     private static CostumeColorPreset? TryReadPreset(GameFileSystem vfs, int ch, int co, int color)
