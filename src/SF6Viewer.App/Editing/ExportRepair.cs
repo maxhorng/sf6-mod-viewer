@@ -13,15 +13,74 @@ namespace SF6Viewer.App.Editing;
 /// </summary>
 public static class ExportRepair
 {
-    public sealed record Result(bool Repaired, string? Folder, string? Zip);
+    public sealed record Result(bool Repaired, string? Folder, string? Zip, bool AlreadyDone = false);
 
     private static readonly Regex MeshRx = new(@"^natives/stm/product/model/esf/esf(\d{3})/(\d{3})/(\d{2})/esf\1_\2_\3\.mesh\.\d+$",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
     private const string ExportMarker = ".sf6modviewer_export";
 
-    /// <summary>Checks a mod folder or archive and, when it needs it, writes the repaired copy under <paramref name="exportsDir"/>.</summary>
-    public static Result Repair(GameFileSystem vfs, string source, string exportsDir, Action<string> log, Func<string, string> loc)
+    /// <summary>
+    /// The mods in a folder, for repairing many at once: the folder itself when it is one mod, else its archives and its
+    /// sub-folders (Fluffy's Mods folder, an exports folder)
+    /// </summary>
+    public static List<string> ModsIn(string folder)
+    {
+        if (Directory.Exists(Path.Combine(folder, "natives")) || File.Exists(Path.Combine(folder, "modinfo.ini"))) return [folder];
+        return Directory.EnumerateFiles(folder).Where(ModArchive.IsArchive)
+            .Concat(Directory.EnumerateDirectories(folder))
+            .Order(StringComparer.OrdinalIgnoreCase).ToList();
+    }
+
+    public sealed record BatchResult(int Checked, int Repaired, int AlreadyDone, int Failed, List<string> Zips);
+
+    /// <summary>Repairs every mod in a folder (<see cref="ModsIn"/>). Only mods that get repaired or fail are logged; a mod
+    /// whose "(fixed)" copy is already in <paramref name="exportsDir"/> is skipped.</summary>
+    public static BatchResult RepairAll(GameFileSystem vfs, string folder, string exportsDir, Action<string> log, Func<string, string> loc,
+        Action<double>? progress = null, CancellationToken ct = default)
+    {
+        var mods = ModsIn(folder);
+        log(string.Format(loc("Checking {0} mods in {1}..."), mods.Count, folder));
+        int repaired = 0, done = 0, failed = 0;
+        var zips = new List<string>();
+        for (int i = 0; i < mods.Count; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            progress?.Invoke((double)i / mods.Count);
+            string name = Path.GetFileName(mods[i].TrimEnd('/', '\\'));
+            var lines = new List<string>();
+            try
+            {
+                var r = Repair(vfs, mods[i], exportsDir, lines.Add, loc, skipDone: true);
+                if (r is { Repaired: true, Zip: { } z }) { repaired++; zips.Add(z); log(name + ": " + lines.LastOrDefault()); }
+                else if (r.AlreadyDone) done++;
+            }
+            catch (Exception ex) { failed++; log(name + ": " + string.Format(loc("Failed: {0}"), ex.GetBaseException().Message)); }
+        }
+        progress?.Invoke(1);
+        return new(mods.Count, repaired, done, failed, zips);
+    }
+
+    /// <summary>Whether a mod can need a repair at all (Outfit Fusion pieces and a mesh), from its file list only: most
+    /// mods are ruled out without unpacking them</summary>
+    public static bool MayNeedRepair(string source)
+    {
+        IEnumerable<string> files = Directory.Exists(source)
+            ? Directory.EnumerateFiles(source, "*", SearchOption.AllDirectories).Select(f => Path.GetRelativePath(source, f).Replace(Path.DirectorySeparatorChar, '/'))
+            : ModArchive.List(source);
+        bool fusion = false, mesh = false;
+        foreach (var f in files)
+        {
+            fusion |= f.Contains("/mvfusion/", StringComparison.OrdinalIgnoreCase);
+            mesh |= f.Contains(".mesh.", StringComparison.OrdinalIgnoreCase);
+            if (fusion && mesh) return true;
+        }
+        return false;
+    }
+
+    /// <summary>Checks a mod folder or archive and, when it needs it, writes the repaired copy under <paramref name="exportsDir"/>.
+    /// With <paramref name="skipDone"/> a mod whose "(fixed)" copy is already there is left alone (repairing many mods again).</summary>
+    public static Result Repair(GameFileSystem vfs, string source, string exportsDir, Action<string> log, Func<string, string> loc, bool skipDone = false)
     {
         string? temp = null;
         string? outDir = null;
@@ -29,6 +88,11 @@ public static class ExportRepair
         try
         {
             string src = source.TrimEnd('/', '\\');
+            if ((File.Exists(src) || Directory.Exists(src)) && !MayNeedRepair(src))
+            {
+                log(loc("Nothing to repair: no part rebuilt by Outfit Fusion has the game's Havok cloth still on."));
+                return new(false, null, null);
+            }
             if (File.Exists(src) && ModArchive.IsArchive(src))
             {
                 temp = Path.Combine(Path.GetTempPath(), "sf6viewer_repair_" + Guid.NewGuid().ToString("N"));
@@ -50,6 +114,13 @@ public static class ExportRepair
             string folderName = string.Concat(fixedName.Select(c => Path.GetInvalidFileNameChars().Contains(c) ? '_' : c)).Trim();
             Directory.CreateDirectory(exportsDir);
             outDir = Path.Combine(exportsDir, folderName);
+            if (skipDone && (Directory.Exists(outDir) || File.Exists(outDir + ".zip")))
+            {
+                log(string.Format(loc("Already repaired earlier: {0}"), outDir + ".zip"));
+                string done = outDir;
+                outDir = null;   // an earlier result: kept as it is
+                return new(false, done, done + ".zip", AlreadyDone: true);
+            }
             for (int n = 2; Directory.Exists(outDir) || File.Exists(outDir + ".zip"); n++)
                 outDir = Path.Combine(exportsDir, $"{folderName} ({n})");   // never over an earlier result
             CopyTree(content, outDir);

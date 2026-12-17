@@ -94,6 +94,7 @@ Capcom changed, and "Which mods does it affect?" lists the mods that replace the
 Tools tab > "Repair an older export": a mod made with Outfit Fusion before the
 Havok cloth fix (the character doesn't show up, or the cloth stretches in game).
 Pick it, and a repaired "(fixed)" copy for Fluffy goes into the export folder.
+"Repair every mod in a folder" (or in Fluffy's Mods folder) checks many at once.
 
 Updates: at startup the program asks GitHub whether a newer version exists
 (turn it off in the Tools tab). "Update now" downloads it from GitHub, checks
@@ -149,6 +150,7 @@ source code: https://github.com/maxhorng/sf6-mod-viewer
 
 「工具」分頁 →「修復舊匯出檔案」：修正 Havok 布料修正之前用「服裝融合」做的模組
 （遊戲裡角色出不來或布料亂拉）。選擇模組後，會在匯出資料夾做一份給 Fluffy 用的「(fixed)」修復版。
+「修復資料夾裡的所有模組」（或 Fluffy Mods 資料夾）可以一次修復很多個。
 
 更新：程式啟動時會到 GitHub 檢查有沒有新版本（可以在「工具」分頁關掉）。
 按「立即更新」會從 GitHub 下載、核對 SHA-256 後替換程式並重新啟動，設定都會保留。
