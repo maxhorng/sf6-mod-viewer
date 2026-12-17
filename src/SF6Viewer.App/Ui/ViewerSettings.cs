@@ -5,6 +5,12 @@ namespace SF6Viewer.App.Ui;
 public sealed class ViewerSettings
 {
     public string GameRoot { get; set; } = "";
+    /// <summary>Fluffy Mod Manager's SF6 folder (installed.ini, Mods) for Tools > Mods without Fluffy's pak edits</summary>
+    public string FluffyFolder { get; set; } = "";
+    /// <summary>Mods without Fluffy's pak edits: installed mods left out, Mods-folder mods put in, and their option folders</summary>
+    public List<string> ModPakOff { get; set; } = [];
+    public List<string> ModPakOn { get; set; } = [];
+    public Dictionary<string, int> ModPakOptions { get; set; } = [];
     /// <summary>"auto", "zh" or "en"</summary>
     public string Language { get; set; } = "auto";
     public string LastTexPath { get; set; } = "";

@@ -1543,6 +1543,7 @@ public sealed partial class ViewerApp : IDisposable
         }
 
         Updater.DrawSettings(_settings);
+        DrawModPatch();
 
         ImGui.SeparatorText(Loc.T("Open single .mesh"));
         ImGui.SetNextItemWidth(-1);

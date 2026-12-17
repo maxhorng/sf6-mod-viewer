@@ -39,6 +39,7 @@ public sealed partial class GameFileSystem : IDisposable
         GameRoot = parent.GameRoot;
         _keys = parent._keys;
         _paks = new List<PakFile>(parent._paks);
+        _viewerModPak = parent._viewerModPak;
         _ownsPaks = false;
         _vanillaOnly = vanillaOnly;
 
@@ -96,6 +97,7 @@ public sealed partial class GameFileSystem : IDisposable
     {
         foreach (var p in _paks) p.Dispose();
         Warnings.Clear();
+        _viewerModPak = ReadViewerModPak(GameRoot);
         var list = new List<PakFile>();
         foreach (var path in DiscoverPakPaths())
         {
@@ -159,7 +161,29 @@ public sealed partial class GameFileSystem : IDisposable
     {
         // Official DLC paks under dlc/ or pdlc/ are never mods (even small pdlc paks with < 3000 entries)
         if (!string.Equals(Path.GetDirectoryName(pak.FilePath), GameRoot, StringComparison.OrdinalIgnoreCase)) return true;
+        // The viewer's own mod pak (Tools > Mods without Fluffy) holds thousands of files but is a mod
+        if (IsViewerModPak(pak.FilePath)) return false;
         return pak.Entries.Count >= ModPakMaxEntries || Path.GetFileName(pak.FilePath).Equals("re_chunk_000.pak", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>Marker the viewer writes next to its mod pak (Tools > Mods without Fluffy): the pak's file name on the first line</summary>
+    public const string ModPakMarker = "sf6modviewer_modpak.json";
+
+    private string? _viewerModPak;   // file name, read with the paks
+
+    private bool IsViewerModPak(string pakPath) =>
+        _viewerModPak is not null && string.Equals(_viewerModPak, Path.GetFileName(pakPath), StringComparison.OrdinalIgnoreCase);
+
+    private static string? ReadViewerModPak(string root)
+    {
+        try
+        {
+            var marker = Path.Combine(root, ModPakMarker);
+            if (!File.Exists(marker)) return null;
+            using var doc = System.Text.Json.JsonDocument.Parse(File.ReadAllText(marker));
+            return doc.RootElement.TryGetProperty("Pak", out var p) ? p.GetString() : null;
+        }
+        catch { return null; }
     }
 
     private PakFile? PakWith(ulong hash)

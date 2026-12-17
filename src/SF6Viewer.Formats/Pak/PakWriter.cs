@@ -43,4 +43,38 @@ public static class PakWriter
         fs.Position = 16;
         fs.Write(table);
     }
+
+    /// <summary>The same pak from path hashes and their contents (a mod's loose file, or an entry of a mod's own pak),
+    /// written one after another. <paramref name="progress"/> gets the bytes written so far.</summary>
+    public static void Write(string pakPath, IReadOnlyList<(ulong hash, Func<Stream> open)> files, Action<long>? progress = null, CancellationToken cancel = default)
+    {
+        const int entrySize = 48;
+        if (files.Select(f => f.hash).Distinct().Count() != files.Count) throw new InvalidDataException("Two files in the pak have the same path");
+        using var fs = new FileStream(pakPath, FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20);
+        var header = new byte[16];
+        BinaryPrimitives.WriteUInt32LittleEndian(header, PakFile.Magic);
+        header[4] = 4; header[5] = 0;
+        BinaryPrimitives.WriteUInt32LittleEndian(header.AsSpan(8), (uint)files.Count);
+        fs.Write(header);
+        var table = new byte[files.Count * entrySize];
+        fs.Write(table);
+        long written = 0;
+        for (int i = 0; i < files.Count; i++)
+        {
+            cancel.ThrowIfCancellationRequested();
+            long offset = fs.Position;
+            using (var src = files[i].open()) src.CopyTo(fs, 1 << 20);
+            long size = fs.Position - offset;
+            written += size;
+            progress?.Invoke(written);
+            var e = table.AsSpan(i * entrySize, entrySize);
+            BinaryPrimitives.WriteUInt32LittleEndian(e, (uint)files[i].hash);
+            BinaryPrimitives.WriteUInt32LittleEndian(e[4..], (uint)(files[i].hash >> 32));
+            BinaryPrimitives.WriteInt64LittleEndian(e[8..], offset);
+            BinaryPrimitives.WriteInt64LittleEndian(e[16..], size);
+            BinaryPrimitives.WriteInt64LittleEndian(e[24..], size);
+        }
+        fs.Position = 16;
+        fs.Write(table);
+    }
 }

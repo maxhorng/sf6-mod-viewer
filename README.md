@@ -22,6 +22,7 @@ A standalone 3D viewer for Street Fighter 6 costumes and mods. It reads the game
 - **Edit tab:** try new colors on any material (black, gold, metal, gloss...), preview only. Colors are remembered per costume and the desktop pet uses them too.
 - **Mod editor** (standalone launcher button in the main viewer, opens in a separate window): import a mod (.zip, .rar, .7z) or folder without installing it (with part filters for Body/Clothes, Hair, Head, and Color presets), recolor it (new color, tint or hue shift), set the skin's shine and sweat (body and face, not hair), make parts see-through or hide them (opacity), per material or per color region (opacity, metal and gloss), **erase** unwanted parts of the clothes with a mouse brush (lock a material to keep it), **paint** color onto the clothes or skin with an airbrush, **fuse outfits** (combine body and clothing meshes from different mods, costumes or even fighters with seam-safe inflate, XYZ offset, per-bone fit, Auto Anti-Clipping, color preset baking, and chain/Havok cloth physics preservation; "add pieces" takes only a mod's new pieces such as a beard; another fighter's body can take this fighter's skin tone), and export a mod for Fluffy Mod Manager (to one slot or several at once). While editing, the model can stand in a T-pose.
 - **Per color number**: the Recolor tab's "Color N only" section changes the colors the game gives each part for one color number (its color preset); the other color numbers keep theirs. Exported into that color's preset file. Texture recolors still show in every color.
+- **Mods after a game update (Tools tab):** a game update or Steam's "Verify integrity" puts the game's own pak back, and mods installed with Fluffy Mod Manager stop working. One button puts Fluffy's installed mods (and, if you tick them, mods from its Mods folder) into one extra patch pak the game reads over its own files. Nothing of the game is changed; "Remove" takes the pak away again.
 - **Strict mode:** like the game, show no model when a file is broken or missing, and list why. Useful to find which mod breaks a character.
 - **F5 reload:** after you install or edit a mod, only the changed files are re-read.
 - **UI language:** English and Traditional Chinese.
@@ -63,7 +64,8 @@ Then `publish/SF6Viewer.App.exe` is renamed to `SF6ModViewer.exe` (with `cimgui.
 
 ### What the program does on your system
 
-- It only **reads** the Street Fighter 6 folder (paks and loose mod files) and never writes to it.
+- It only **reads** the Street Fighter 6 folder (paks and loose mod files) and never changes the game's files.
+- **"Put the mods in" (Tools tab) only:** it writes one new pak, `re_chunk_000.pak.patch_NNN.pak`, and `sf6modviewer_modpak.json` (which pak it wrote) into the game folder. It reads Fluffy Mod Manager's `installed.ini` and `Mods` folder but never changes them; a mod archive from the `Mods` folder is unpacked into `mod_cache` next to the executable. "Remove" deletes that pak (or empties it, if the game has a later patch pak) and the json.
 - It writes only its own settings files (`viewer_settings.json`, `pet_settings.json`, `color_edits.json`) next to the executable (plus a PNG when run with the `--snapshot` testing option).
 - **Mod editor only:** an imported mod zip is unpacked into an `imported` folder next to the executable, and an exported recolor mod (a folder and a zip) is written to the folder you choose (`exports` next to the executable by default). An export only ever replaces a previous export of the same name, never other files or folders.
 - **Update check only:** at startup it asks GitHub's public API whether a newer release of this project exists (`api.github.com/repos/maxhorng/sf6-mod-viewer/releases/latest`), sending nothing but a generic `SF6ModViewer/<version>` User-Agent. It can be turned off in the Tools tab. "Update now" downloads the release zip from GitHub, checks its SHA-256 against the one GitHub lists, and replaces only the program and its DLLs next to the executable (the old files are kept as `*.old` until the next start). It makes no other network connections.
@@ -125,6 +127,7 @@ This is an unofficial fan-made tool. It is not affiliated with, endorsed by or s
   - 「其他角色的招式…」：讓桌寵做其他角色的必殺技、超必殺技、挑釁和勝利姿勢（例如桑吉爾夫發波動拳）。
 - **編輯分頁：** 替任何材質試新顏色（黑、金、金屬感、光澤…），只是預覽，不會改動遊戲或模組。顏色依服裝記住，桌寵也會套用。
 - **模組編輯器**（主視窗左下獨立啟動按鈕，另開視窗）：不用安裝就能匯入模組（.zip、.rar、.7z）或資料夾（支援身體／衣服、頭髮、頭部、配色預設分件篩選），換色、調整肌膚油光與汗水、設定半透明／隱形（可整個材質或分顏色區域調整透明度、金屬度與光澤），用滑鼠**擦除**不要的衣服部分（可鎖定材質不被擦到），用**噴槍**直接在衣服或皮膚上上色，並支援**服裝融合**（將不同服裝、模組甚至不同角色的身體與衣服合併，提供無縫膨脹、XYZ 位移、逐骨頭微調、一鍵防破圖、自動烘焙配色與保留 chain／Havok 布料物理；「加入部件」只取模組新增的部件，例如鬍子；其他角色的身體可以改成這個角色的膚色），再匯出成 Fluffy Mod Manager 模組（可一次匯出到多個槽位）。編輯時模型可以擺成 T 字姿勢。
+- **遊戲更新後的模組（「工具」分頁）：** 遊戲更新或 Steam 的「驗證檔案完整性」會把遊戲自己的 pak 還原，用 Fluffy Mod Manager 裝的模組就會失效。按一個按鈕就能把 Fluffy 已安裝的模組（也可以勾選 Mods 資料夾裡的模組）放進一個額外的 patch pak，遊戲會優先讀它。不會修改遊戲本身的檔案；按「移除」就會拿掉。
 - **嚴格模式：** 像遊戲一樣，檔案壞掉或缺檔時不顯示模型，並列出原因，方便找出是哪個模組讓角色壞掉。
 - **F5 重新載入：** 裝好或改了模組，按一下就更新。
 - **介面語言：** 繁體中文和英文。

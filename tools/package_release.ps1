@@ -83,6 +83,11 @@ Mod Editor (standalone button above Desktop Pet, or Edit tab):
   "Color N only" changes only one color number's preset.
   Export to several slots at once; each mod's name ends in " C<n>".
 
+Mods stopped working after a game update (or Steam's "Verify integrity")?
+Tools tab > "Mods after a game update": "Put the mods in" puts Fluffy's installed
+mods into one extra pak the game reads first (close the game first; do it again
+after changing mods in Fluffy). "Remove" takes it away; game files are not changed.
+
 Updates: at startup the program asks GitHub whether a newer version exists
 (turn it off in the Tools tab). "Update now" downloads it from GitHub, checks
 its SHA-256, replaces the program and restarts; your settings are kept.
@@ -126,6 +131,11 @@ source code: https://github.com/maxhorng/sf6-mod-viewer
 - 匯出成 Fluffy Mod Manager 模組（「完整模組」或「只有調色」，支援資料夾與 .pak）。
   「只改顏色 N」只會修改該顏色編號的預設檔。
   可以一次匯出到多個槽位，模組名稱後面會加上「 C<n>」。
+
+遊戲更新（或 Steam「驗證檔案完整性」）後模組失效？
+「工具」分頁 →「遊戲更新後的模組」：按「放入模組」就會把 Fluffy 已安裝的模組放進一個
+遊戲會優先讀取的額外 pak（請先關閉遊戲；在 Fluffy 改過模組後要再按一次）。
+按「移除」就會拿掉，不會修改遊戲本身的檔案。
 
 更新：程式啟動時會到 GitHub 檢查有沒有新版本（可以在「工具」分頁關掉）。
 按「立即更新」會從 GitHub 下載、核對 SHA-256 後替換程式並重新啟動，設定都會保留。
