@@ -1547,6 +1547,7 @@ public sealed partial class ViewerApp : IDisposable
         Updater.DrawSettings(_settings);
         DrawModPatch();
         DrawFingerprint();
+        DrawExportRepair();
 
         ImGui.SeparatorText(Loc.T("Open single .mesh"));
         ImGui.SetNextItemWidth(-1);

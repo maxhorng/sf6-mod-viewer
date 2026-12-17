@@ -602,6 +602,21 @@ public static class Loc
         ["None of the {0} mods checked replaces a file the update changed."] = "檢查的 {0} 個模組都沒有蓋掉這次更新修改的檔案。",
         ["{0} of {1} mods replace files the update changed. Their copies of those files are from before the update: if such a mod looks wrong in game, it needs an update from its author (or a new export from this viewer)."] = "{1} 個模組中有 {0} 個蓋掉了這次更新修改的檔案。它們裡面的這些檔案是更新前的版本：如果這些模組在遊戲裡看起來不對，就需要作者更新（或用本檢視器重新匯出）。",
         ["{0} ({1} changed, {2} no longer in the game)"] = "{0}（{1} 個被修改、{2} 個遊戲已不再使用）",
+        ["Repair an older export"] = "修復舊匯出檔案",
+        ["For a mod made with Outfit Fusion in an older version of this viewer: when the costume has Havok cloth, the rebuilt mesh can make the character not show up or the cloth stretch in game. This checks a mod and, if it needs it, makes a repaired copy named \"(fixed)\" (folder and zip for Fluffy) in the export folder. The mod you pick is not changed."] = "給用舊版檢視器「服裝融合」做的模組：如果那套服裝有 Havok 布料，重建過的模型在遊戲裡可能讓角色出不來或布料亂拉。這裡會檢查模組，需要的話在匯出資料夾做一份名為「(fixed)」的修復版（資料夾和給 Fluffy 用的 zip）。你選的原模組不會被修改。",
+        ["Choose a mod zip..."] = "選擇模組壓縮檔...",
+        ["Choose a mod folder..."] = "選擇模組資料夾...",
+        ["The mod to repair"] = "要修復的模組",
+        ["Checking {0}..."] = "正在檢查 {0}...",
+        ["Checking the mod..."] = "正在檢查模組...",
+        ["Install the \"(fixed)\" zip in Fluffy in place of the old mod (uninstall the old one first), and try it in game."] = "在 Fluffy 裡先解除安裝舊模組，再安裝「(fixed)」的 zip，然後進遊戲試試看。",
+        ["Unpacking the archive..."] = "正在解壓縮...",
+        ["{0}: files inside a .pak can't be checked."] = "{0}：無法檢查 .pak 裡面的檔案。",
+        ["Nothing to repair: no part rebuilt by Outfit Fusion has the game's Havok cloth still on."] = "不需要修復：沒有任何「服裝融合」重建過的部位還開著遊戲原本的 Havok 布料。",
+        ["Repaired {0} part(s): {1}"] = "已修復 {0} 個部位：{1}",
+        ["{0}: mesh could not be read ({1})"] = "{0}：無法讀取模型（{1}）",
+        ["{0}: unknown havok.user layout, left as it is"] = "{0}：havok.user 格式不明，維持原樣",
+        ["{0}: rebuilt mesh ({1:N0} vertices, the game's has {2:N0}); Havok cloth switched off, {3} cloth-only bones, {4:N0} vertices re-skinned."] = "{0}：模型重建過（{1:N0} 個頂點，原版 {2:N0} 個）；已關掉 Havok 布料，{3} 根只由布料帶動的骨頭，重新綁定 {4:N0} 個頂點。",
     };
 
     /// <summary>Every Chinese character the UI can show (for the font atlas)</summary>

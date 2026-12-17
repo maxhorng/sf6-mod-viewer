@@ -175,6 +175,16 @@ if (cli.Length >= 5 && cli[0] == "--export")
     return;
 }
 
+// --repair-export <modFolderOrArchive> <outFolder>: Tools > "Repair an older export" (ExportRepair): a "(fixed)" copy if it needs one
+if (cli.Length >= 3 && cli[0] == "--repair-export")
+{
+    var root = SF6Viewer.App.Ui.ViewerSettings.Load().GameRoot;
+    using var vfs = SF6Viewer.Formats.Vfs.GameFileSystem.Open(root, SF6Viewer.Formats.Pak.PakKeys.TryLoad(Path.Combine(AppContext.BaseDirectory, "pak_keys.json")));
+    var res = SF6Viewer.App.Editing.ExportRepair.Repair(vfs, cli[1], cli[2], Console.WriteLine, s => s);
+    Console.WriteLine($"repaired={res.Repaired} folder={res.Folder} zip={res.Zip}");
+    return;
+}
+
 // --fusion-test <character> <costumeA> <costumeB> <outFolder> [characterB]: end-to-end Outfit Fusion + anti-clip + transparency export & reload test
 // (characterB: clothes from another fighter; SF6_FUSION_DUMP=<dir> writes the fused files there for --snapshot with SF6_OVERLAY)
 if (cli.Length >= 5 && cli[0] == "--fusion-test")

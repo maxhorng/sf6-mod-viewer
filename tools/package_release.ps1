@@ -91,6 +91,10 @@ after changing mods in Fluffy). "Remove" takes it away; game files are not chang
 After an SF6 update, Tools tab > "Game file fingerprint" shows which game files
 Capcom changed, and "Which mods does it affect?" lists the mods that replace them.
 
+Tools tab > "Repair an older export": a mod made with Outfit Fusion before the
+Havok cloth fix (the character doesn't show up, or the cloth stretches in game).
+Pick it, and a repaired "(fixed)" copy for Fluffy goes into the export folder.
+
 Updates: at startup the program asks GitHub whether a newer version exists
 (turn it off in the Tools tab). "Update now" downloads it from GitHub, checks
 its SHA-256, replaces the program and restarts; your settings are kept.
@@ -142,6 +146,9 @@ source code: https://github.com/maxhorng/sf6-mod-viewer
 
 快打更新後，「工具」分頁 →「遊戲檔案指紋」會顯示 Capcom 改了哪些遊戲檔案，
 按「影響了哪些模組？」會列出蓋掉這些檔案的模組。
+
+「工具」分頁 →「修復舊匯出檔案」：修正 Havok 布料修正之前用「服裝融合」做的模組
+（遊戲裡角色出不來或布料亂拉）。選擇模組後，會在匯出資料夾做一份給 Fluffy 用的「(fixed)」修復版。
 
 更新：程式啟動時會到 GitHub 檢查有沒有新版本（可以在「工具」分頁關掉）。
 按「立即更新」會從 GitHub 下載、核對 SHA-256 後替換程式並重新啟動，設定都會保留。

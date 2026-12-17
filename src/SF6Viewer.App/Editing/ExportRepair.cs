@@ -1,0 +1,203 @@
+using System.IO.Compression;
+using System.Text.RegularExpressions;
+using SF6Viewer.Formats.Mesh;
+using SF6Viewer.Formats.Vfs;
+
+namespace SF6Viewer.App.Editing;
+
+/// <summary>
+/// Repairs a mod made before <see cref="HavokClothFix"/> was part of the export: a costume part Outfit Fusion rebuilt
+/// (its vertex count differs from the game's, its costume has an mvfusion folder) while the slot's Havok cloth is still on. The cloth gets switched off in
+/// the part's havok.user and the pieces only the cloth moved are re-skinned to the body, as a new export does. The source
+/// mod is not changed: the result is a copy named "... (fixed)" (folder and Fluffy zip) in the exports folder.
+/// </summary>
+public static class ExportRepair
+{
+    public sealed record Result(bool Repaired, string? Folder, string? Zip);
+
+    private static readonly Regex MeshRx = new(@"^natives/stm/product/model/esf/esf(\d{3})/(\d{3})/(\d{2})/esf\1_\2_\3\.mesh\.\d+$",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    private const string ExportMarker = ".sf6modviewer_export";
+
+    /// <summary>Checks a mod folder or archive and, when it needs it, writes the repaired copy under <paramref name="exportsDir"/>.</summary>
+    public static Result Repair(GameFileSystem vfs, string source, string exportsDir, Action<string> log, Func<string, string> loc)
+    {
+        string? temp = null;
+        string? outDir = null;
+        bool keep = false;
+        try
+        {
+            string src = source.TrimEnd('/', '\\');
+            if (File.Exists(src) && ModArchive.IsArchive(src))
+            {
+                temp = Path.Combine(Path.GetTempPath(), "sf6viewer_repair_" + Guid.NewGuid().ToString("N"));
+                log(loc("Unpacking the archive..."));
+                ModArchive.Extract(src, temp);
+                src = temp;
+            }
+            else if (!Directory.Exists(src)) throw new DirectoryNotFoundException(source);
+
+            // A Fluffy zip holds one folder named after the mod: start inside it
+            string content = src;
+            while (!Directory.Exists(Path.Combine(content, "natives")) && !Directory.EnumerateFiles(content).Any()
+                   && Directory.GetDirectories(content) is { Length: 1 } only)
+                content = only[0];
+
+            string baseName = ModInfoName(Path.Combine(content, "modinfo.ini"))
+                ?? (temp is not null ? Path.GetFileNameWithoutExtension(source) : Path.GetFileName(source.TrimEnd('/', '\\')));
+            string fixedName = baseName.EndsWith("(fixed)", StringComparison.OrdinalIgnoreCase) ? baseName : baseName + " (fixed)";
+            string folderName = string.Concat(fixedName.Select(c => Path.GetInvalidFileNameChars().Contains(c) ? '_' : c)).Trim();
+            Directory.CreateDirectory(exportsDir);
+            outDir = Path.Combine(exportsDir, folderName);
+            for (int n = 2; Directory.Exists(outDir) || File.Exists(outDir + ".zip"); n++)
+                outDir = Path.Combine(exportsDir, $"{folderName} ({n})");   // never over an earlier result
+            CopyTree(content, outDir);
+
+            int repaired = 0;
+            foreach (var root in ModPatch.Options(outDir))
+            {
+                if (!Directory.Exists(Path.Combine(root, "natives")))
+                {
+                    log(string.Format(loc("{0}: files inside a .pak can't be checked."), Rel(outDir, root)));
+                    continue;
+                }
+                repaired += RepairRoot(vfs, root, s => log(Rel(outDir, root) is { Length: > 0 } r ? r + ": " + s : s), loc);
+            }
+            if (repaired == 0)
+            {
+                log(loc("Nothing to repair: no part rebuilt by Outfit Fusion has the game's Havok cloth still on."));
+                return new(false, null, null);
+            }
+
+            foreach (var ini in Directory.EnumerateFiles(outDir, "modinfo.ini", SearchOption.AllDirectories))
+                RenameModInfo(ini);
+            if (File.Exists(Path.Combine(outDir, ExportMarker))) File.Delete(Path.Combine(outDir, ExportMarker));   // not this viewer's export
+            string zip = outDir + ".zip";
+            ZipFile.CreateFromDirectory(outDir, zip, CompressionLevel.Optimal, includeBaseDirectory: true);
+            keep = true;
+            log(string.Format(loc("Repaired {0} part(s): {1}"), repaired, zip));
+            return new(true, outDir, zip);
+        }
+        finally
+        {
+            if (temp is not null) try { Directory.Delete(temp, true); } catch { }
+            if (!keep && outDir is not null && Directory.Exists(outDir)) try { Directory.Delete(outDir, true); } catch { }   // the copy made above
+        }
+    }
+
+    /// <summary>Repairs one mod folder (the one holding natives) in place. Returns the number of parts repaired.</summary>
+    public static int RepairRoot(GameFileSystem vfs, string root, Action<string> log, Func<string, string> loc)
+    {
+        using var game = vfs.CreateVanillaView();
+        using var view = vfs.CreateOverlayView([root], vanillaBase: true);
+        string natives = Path.Combine(root, "natives");
+        int repaired = 0;
+        foreach (var file in Directory.EnumerateFiles(natives, "*.mesh.*", SearchOption.AllDirectories).Order(StringComparer.OrdinalIgnoreCase))
+        {
+            string rel = Path.GetRelativePath(root, file).Replace(Path.DirectorySeparatorChar, '/');
+            var m = MeshRx.Match(rel);
+            if (!m.Success) continue;
+            int ch = int.Parse(m.Groups[1].Value), co = int.Parse(m.Groups[2].Value), pn = int.Parse(m.Groups[3].Value);
+            string label = $"esf{ch:000} {co:000} part {pn:00}";
+
+            // Rebuilt: not the game's vertices any more (erasing only hides triangles and keeps them)
+            if (game.ReadFile(rel) is not { } orig) continue;   // not an official part
+            int modVerts, gameVerts;
+            try { modVerts = MeshFile.Read(File.ReadAllBytes(file)).VertexCount; gameVerts = MeshFile.Read(orig).VertexCount; }
+            catch (Exception ex) { log(string.Format(loc("{0}: mesh could not be read ({1})"), label, ex.Message)); continue; }
+            if (modVerts == gameVerts) continue;
+            // Made by Outfit Fusion (it puts the pieces' textures in the costume's mvfusion folder). Another author's body
+            // with the game's cloth still on is how many working mods ship (the cloth bones kept as the author weighted
+            // them); only fused pieces break under it
+            if (!Directory.Exists(Path.Combine(root, "natives", "stm", "product", "model", "esf", $"esf{ch:000}", $"{co:000}", "mvfusion"))) continue;
+
+            // The cloth that's on for this part (the mod's havok.user, else the game's)
+            var turnOff = new List<(string path, byte[] data)>();
+            byte[]? clothUser = null;
+            foreach (var up in HavokClothFix.UserPaths(ch, co, pn))
+            {
+                if (view.ReadFile(up) is not { } user) continue;
+                if (HavokClothFix.Disabled(user) is not { } d) { log(string.Format(loc("{0}: unknown havok.user layout, left as it is"), label)); continue; }
+                if (d.AsSpan().SequenceEqual(user)) continue;   // already off
+                turnOff.Add((up, d));
+                clothUser ??= user;
+            }
+            if (turnOff.Count == 0) continue;
+
+            // Only a mesh with vertices on bones only the cloth moves breaks (stretches, or the fighter doesn't show);
+            // a rebuilt mesh with none (another author's body that leaves the cloth pieces out) works as it is
+            var clothNames = new HashSet<string>(StringComparer.Ordinal);
+            string clothPath = HavokClothFix.ClothPath(clothUser!) ?? $"natives/stm/product/model/esf/esf{ch:000}/{co:000}/esf{ch:000}_{co:000}_{pn:00}.havokcloth.1.x64";
+            if (view.ReadFile(clothPath) is not { } cloth) continue;
+            // A mod with a cloth of its own (made for its mesh by the body's author) works as it is: only the game's
+            // cloth under a rebuilt mesh is wrong
+            string ownCloth = Path.Combine(root, clothPath.Replace('/', Path.DirectorySeparatorChar));
+            if (File.Exists(ownCloth) && (game.ReadFile(clothPath) is not { } gameCloth || !gameCloth.AsSpan().SequenceEqual(cloth))) continue;
+            clothNames.UnionWith(HavokClothFix.Names(cloth));
+            if (clothNames.Count == 0) continue;
+            var part = OutfitFusion.LoadPart(view, ch, co, pn, out var err);   // the mod's own mesh: same path
+            if (part is null) { log(label + ": " + (err ?? "")); continue; }
+            if (!part.MeshPath.Equals(rel, StringComparison.OrdinalIgnoreCase)) continue;   // another mesh version than the game's
+            var alive = HavokClothFix.FighterJoints(view, ch);
+            if (alive.Count == 0) continue;   // without the skeleton every costume bone would look cloth-only
+            alive.UnionWith(OutfitFusion.ChainBoneNames(view, part));
+            alive.UnionWith(HavokClothFix.DriverTargets(view, part.MeshPath));
+            var deadBones = HavokClothFix.ClothParticles(part.Mesh, clothNames, alive);
+            int dead = deadBones.Count;
+            int moved = HavokClothFix.FollowNearest(part.Mesh, deadBones);
+            if (moved == 0) continue;
+
+            File.WriteAllBytes(file, MeshWriter.Write(part.Mesh));
+            foreach (var (up, d) in turnOff)
+            {
+                string dst = Path.Combine(root, up.Replace('/', Path.DirectorySeparatorChar));
+                Directory.CreateDirectory(Path.GetDirectoryName(dst)!);
+                File.WriteAllBytes(dst, d);
+            }
+            log(string.Format(loc("{0}: rebuilt mesh ({1:N0} vertices, the game's has {2:N0}); Havok cloth switched off, {3} cloth-only bones, {4:N0} vertices re-skinned."),
+                label, modVerts, gameVerts, dead, moved));
+            repaired++;
+        }
+        return repaired;
+    }
+
+    private static string? ModInfoName(string ini)
+    {
+        if (!File.Exists(ini)) return null;
+        foreach (var line in File.ReadLines(ini))
+        {
+            int eq = line.IndexOf('=');
+            if (eq > 0 && line[..eq].Trim().Equals("name", StringComparison.OrdinalIgnoreCase) && line[(eq + 1)..].Trim() is { Length: > 0 } v) return v;
+        }
+        return null;
+    }
+
+    private static void RenameModInfo(string ini)
+    {
+        var lines = File.ReadAllLines(ini);
+        bool changed = false;
+        for (int i = 0; i < lines.Length; i++)
+        {
+            int eq = lines[i].IndexOf('=');
+            if (eq <= 0 || !lines[i][..eq].Trim().Equals("name", StringComparison.OrdinalIgnoreCase)) continue;
+            string v = lines[i][(eq + 1)..].Trim();
+            if (v.Length == 0 || v.EndsWith("(fixed)", StringComparison.OrdinalIgnoreCase)) continue;
+            lines[i] = lines[i][..(eq + 1)] + v + " (fixed)";
+            changed = true;
+        }
+        if (changed) File.WriteAllLines(ini, lines);
+    }
+
+    private static void CopyTree(string from, string to)
+    {
+        Directory.CreateDirectory(to);
+        foreach (var d in Directory.EnumerateDirectories(from, "*", SearchOption.AllDirectories))
+            Directory.CreateDirectory(Path.Combine(to, Path.GetRelativePath(from, d)));
+        foreach (var f in Directory.EnumerateFiles(from, "*", SearchOption.AllDirectories))
+            File.Copy(f, Path.Combine(to, Path.GetRelativePath(from, f)));
+    }
+
+    private static string Rel(string outDir, string root) =>
+        Path.GetRelativePath(outDir, root) is "." ? "" : Path.GetRelativePath(outDir, root).Replace(Path.DirectorySeparatorChar, '/');
+}
