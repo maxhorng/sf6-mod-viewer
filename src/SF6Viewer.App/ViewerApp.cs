@@ -166,6 +166,7 @@ public sealed partial class ViewerApp : IDisposable
             _catalog = CostumeScanner.Scan(_vfs);
             _status = Loc.F("Loaded {0} paks, found {1} characters", _vfs.Paks.Count, _catalog.Count);
             _settings.Save();
+            UpdateFingerprint();
 
             // The last run died showing the last costume: don't open it again by itself (the notice offers it)
             if (_previousCrash is not null) _status = Loc.T("The viewer closed unexpectedly last time. See the notice.");
@@ -310,6 +311,7 @@ public sealed partial class ViewerApp : IDisposable
         if (_loading is not null) { _reloadQueued = true; return; }
 
         bool paksChanged = _vfs.RefreshPaks();
+        if (paksChanged) UpdateFingerprint();
         _catalog = CostumeScanner.Scan(_vfs);
         if (_tex is not null && !string.IsNullOrWhiteSpace(_texPathInput)) LoadTexture(_texPathInput);
 
@@ -1544,6 +1546,7 @@ public sealed partial class ViewerApp : IDisposable
 
         Updater.DrawSettings(_settings);
         DrawModPatch();
+        DrawFingerprint();
 
         ImGui.SeparatorText(Loc.T("Open single .mesh"));
         ImGui.SetNextItemWidth(-1);

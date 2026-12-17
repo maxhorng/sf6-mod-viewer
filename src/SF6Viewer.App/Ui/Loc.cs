@@ -587,6 +587,21 @@ public static class Loc
         ["Writing {0} ({1:N0} files, {2:F1} GB)..."] = "正在寫入 {0}（{1:N0} 個檔案，{2:F1} GB）...",
         ["{0} files Fluffy lists were not on disk and were left out."] = "Fluffy 列出的 {0} 個檔案不在磁碟上，已略過。",
         ["Done: {0} mods, {1:N0} files in {2}. Start the game."] = "完成：{0} 個模組，{1:N0} 個檔案已寫入 {2}。可以啟動遊戲了。",
+        ["The game was updated: Tools > Game file fingerprint shows what changed."] = "遊戲有更新：「工具」→「遊戲檔案指紋」可以看到改了什麼。",
+        ["Could not record the game file fingerprint: {0}"] = "無法記錄遊戲檔案指紋：{0}",
+        ["Game file fingerprint"] = "遊戲檔案指紋",
+        ["Recording the game files..."] = "正在記錄遊戲檔案...",
+        ["Not recorded yet."] = "還沒有記錄。",
+        ["Recorded {0}: {1:N0} game files."] = "已記錄 {0}：{1:N0} 個遊戲檔案。",
+        ["After the next SF6 update, this shows which game files Capcom changed and which of your mods replace them. Nothing to do: it is recorded by itself when the viewer opens the game."] = "下次快打更新後，這裡會顯示 Capcom 改了哪些遊戲檔案，以及你的哪些模組蓋掉了這些檔案。不用做任何事：檢視器開啟遊戲時會自動記錄。",
+        ["Game update (since {0}): {1:N0} files changed, {2:N0} new, {3:N0} removed."] = "遊戲更新（自 {0} 起）：{1:N0} 個檔案被修改、{2:N0} 個新增、{3:N0} 個移除。",
+        ["Also every mod in Fluffy's Mods folder (slower)"] = "也檢查 Fluffy Mods 資料夾裡的所有模組（較慢）",
+        ["Which mods does it affect?"] = "影響了哪些模組？",
+        ["Choose Fluffy's folder above first."] = "請先在上面選擇 Fluffy 的資料夾。",
+        ["Checking the mods..."] = "正在檢查模組...",
+        ["None of the {0} mods checked replaces a file the update changed."] = "檢查的 {0} 個模組都沒有蓋掉這次更新修改的檔案。",
+        ["{0} of {1} mods replace files the update changed. Their copies of those files are from before the update: if such a mod looks wrong in game, it needs an update from its author (or a new export from this viewer)."] = "{1} 個模組中有 {0} 個蓋掉了這次更新修改的檔案。它們裡面的這些檔案是更新前的版本：如果這些模組在遊戲裡看起來不對，就需要作者更新（或用本檢視器重新匯出）。",
+        ["{0} ({1} changed, {2} no longer in the game)"] = "{0}（{1} 個被修改、{2} 個遊戲已不再使用）",
     };
 
     /// <summary>Every Chinese character the UI can show (for the font atlas)</summary>

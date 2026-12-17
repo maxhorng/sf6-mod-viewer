@@ -15,6 +15,13 @@ public static class ModArchive
 
     public static bool IsArchive(string path) => Extensions.Any(e => path.EndsWith(e, StringComparison.OrdinalIgnoreCase));
 
+    /// <summary>The file paths in an archive, without unpacking it</summary>
+    public static List<string> List(string archive)
+    {
+        using var a = ArchiveFactory.OpenArchive(archive);
+        return a.Entries.Where(e => !e.IsDirectory && !string.IsNullOrEmpty(e.Key)).Select(e => e.Key!.Replace("\\", "/")).ToList();
+    }
+
     public static void Extract(string archive, string folder)
     {
         var root = Path.GetFullPath(folder);

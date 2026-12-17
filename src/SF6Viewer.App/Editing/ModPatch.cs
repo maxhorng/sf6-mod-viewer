@@ -112,6 +112,24 @@ public static class ModPatch
             .Where(d => Directory.Exists(Path.Combine(d, "natives")) || Directory.EnumerateFiles(d, "*.pak").Any())
             .ToList();
 
+    /// <summary>The game paths (natives/...) a mod replaces: Fluffy's list for an installed mod, else every loose file in
+    /// the folder or archive (all its options). Files inside a mod's own .pak are not listed.</summary>
+    public static List<string> GamePaths(ModItem mod)
+    {
+        IEnumerable<string> raw = mod.Installed ? mod.Files
+            : mod.Source is null ? []
+            : Directory.Exists(mod.Source) ? Directory.EnumerateFiles(mod.Source, "*", SearchOption.AllDirectories).Select(f => Path.GetRelativePath(mod.Source, f).Replace(Path.DirectorySeparatorChar, '/'))
+            : File.Exists(mod.Source) ? ModArchive.List(mod.Source) : [];
+        var list = new List<string>();
+        foreach (var f in raw)
+        {
+            int i = f.StartsWith("natives/", StringComparison.OrdinalIgnoreCase) ? 0 : f.IndexOf("/natives/", StringComparison.OrdinalIgnoreCase) + 1;
+            if (i < 0 || (i == 0 && !f.StartsWith("natives/", StringComparison.OrdinalIgnoreCase))) continue;
+            list.Add(f[i..]);
+        }
+        return list;
+    }
+
     /// <summary>A Mods-folder entry as a folder (an archive is unpacked once into the viewer's mod_cache)</summary>
     public static string Unpacked(string source)
     {

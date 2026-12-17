@@ -11,6 +11,7 @@ public sealed partial class ViewerApp
 {
     private List<ModPatch.ModItem>? _modList;
     private string? _modListFor;
+    private DateTime _modListIni;
     private Task<string?>? _fluffyFind;
     private Task<string?>? _fluffyPick;
     private Task<string>? _modPakTask;
@@ -46,8 +47,10 @@ public sealed partial class ViewerApp
             _fluffyPick = Dialogs.PickFolder(Loc.T("Fluffy Mod Manager's folder"), fluffy);
         if (fluffy is null || _vfs is null) return;
 
-        if (_modList is null || _modListFor != fluffy)
+        var iniTime = File.GetLastWriteTimeUtc(Path.Combine(fluffy, "installed.ini"));   // Fluffy changed its mods: list again
+        if (_modList is null || _modListFor != fluffy || _modListIni != iniTime)
         {
+            _modListIni = iniTime;
             try { _modList = ModPatch.List(fluffy); } catch (Exception ex) { _modList = []; _status = ex.Message; }
             _modListFor = fluffy;
         }

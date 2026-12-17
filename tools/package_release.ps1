@@ -88,6 +88,9 @@ Tools tab > "Mods after a game update": "Put the mods in" puts Fluffy's installe
 mods into one extra pak the game reads first (close the game first; do it again
 after changing mods in Fluffy). "Remove" takes it away; game files are not changed.
 
+After an SF6 update, Tools tab > "Game file fingerprint" shows which game files
+Capcom changed, and "Which mods does it affect?" lists the mods that replace them.
+
 Updates: at startup the program asks GitHub whether a newer version exists
 (turn it off in the Tools tab). "Update now" downloads it from GitHub, checks
 its SHA-256, replaces the program and restarts; your settings are kept.
@@ -136,6 +139,9 @@ source code: https://github.com/maxhorng/sf6-mod-viewer
 「工具」分頁 →「遊戲更新後的模組」：按「放入模組」就會把 Fluffy 已安裝的模組放進一個
 遊戲會優先讀取的額外 pak（請先關閉遊戲；在 Fluffy 改過模組後要再按一次）。
 按「移除」就會拿掉，不會修改遊戲本身的檔案。
+
+快打更新後，「工具」分頁 →「遊戲檔案指紋」會顯示 Capcom 改了哪些遊戲檔案，
+按「影響了哪些模組？」會列出蓋掉這些檔案的模組。
 
 更新：程式啟動時會到 GitHub 檢查有沒有新版本（可以在「工具」分頁關掉）。
 按「立即更新」會從 GitHub 下載、核對 SHA-256 後替換程式並重新啟動，設定都會保留。
