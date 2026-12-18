@@ -15,14 +15,70 @@ public sealed partial class ViewerApp
     private double _repairProgress;
     private readonly List<string> _repairLog = [];
     private readonly List<string> _repairMade = [];   // the "(fixed)" zips of the last run
+    private (Vector2 Min, Vector2 Max, bool Open) _toolsTab;   // the Tools tab header, for the hint bubble
+    private bool _scrollToRepair;
+
+    /// <summary>A small speech bubble under the Tools tab: mods that black-screen after a game update can be repaired
+    /// there. Shown until it is closed or the repair section has been on screen.</summary>
+    private void DrawRepairHint()
+    {
+        if (_settings.RepairHintSeen || _vfs is null || _toolsTab.Open || _toolsTab.Max.X <= 0) return;
+        float s = Theme.Scale, tip = 9 * s;
+        float panelW = PanelW(ImGui.GetIO().DisplaySize.X);
+        float w = MathF.Min(300 * s, panelW - 16 * s);
+        float cx = (_toolsTab.Min.X + _toolsTab.Max.X) / 2;
+        float x = Math.Clamp(cx - w * 0.75f, 8 * s, MathF.Max(8 * s, panelW - w - 8 * s));
+        ImGui.SetNextWindowPos(new Vector2(x, _toolsTab.Max.Y + tip));
+        ImGui.SetNextWindowSize(new Vector2(w, 0));
+        var bg = new Vector4(0.13f, 0.14f, 0.17f, 1f);
+        ImGui.PushStyleColor(ImGuiCol.WindowBg, bg);
+        ImGui.PushStyleColor(ImGuiCol.Border, Theme.Accent);
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowRounding, 10 * s);
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowBorderSize, 1.5f * s);
+        ImGui.PushStyleVar(ImGuiStyleVar.WindowPadding, new Vector2(12, 10) * s);
+        if (ImGui.Begin("##repairhint", ImGuiWindowFlags.NoDecoration | ImGuiWindowFlags.AlwaysAutoResize | ImGuiWindowFlags.NoSavedSettings
+                                        | ImGuiWindowFlags.NoFocusOnAppearing | ImGuiWindowFlags.NoNav | ImGuiWindowFlags.NoMove))
+        {
+            // the tail pointing up at the tab
+            var dl = ImGui.GetWindowDrawList();
+            var top = ImGui.GetWindowPos().Y;
+            dl.PushClipRectFullScreen();
+            var a = new Vector2(cx - tip, top + 1.5f * s); var b = new Vector2(cx + tip, top + 1.5f * s); var c = new Vector2(cx, top - tip + 1);
+            dl.AddTriangleFilled(a, b, c, ImGui.GetColorU32(bg));
+            dl.AddLine(a, c, ImGui.GetColorU32(Theme.Accent), 1.5f * s);
+            dl.AddLine(c, b, ImGui.GetColorU32(Theme.Accent), 1.5f * s);
+            dl.PopClipRect();
+
+            ImGui.PushTextWrapPos(0);
+            ImGui.TextColored(Theme.Accent, Loc.T("Mods black-screen after a game update?"));
+            ImGui.TextUnformatted(Loc.T("The Tools tab can repair them, every mod in Fluffy's Mods folder in one click."));
+            ImGui.PopTextWrapPos();
+            ImGui.Spacing();
+            if (Theme.PrimaryButton(Loc.T("Show me") + "##hintgo", new Vector2(0, 0)))
+            { _pendingTab = "tools"; _scrollToRepair = true; CloseRepairHint(); }
+            ImGui.SameLine();
+            if (ImGui.Button(Loc.T("Got it") + "##hintok")) CloseRepairHint();
+        }
+        ImGui.End();
+        ImGui.PopStyleVar(3);
+        ImGui.PopStyleColor(2);
+    }
+
+    private void CloseRepairHint()
+    {
+        if (_settings.RepairHintSeen) return;
+        _settings.RepairHintSeen = true;
+        _settings.Save();
+    }
 
     private void DrawExportRepair()
     {
         if (_vfs is null) return;
         ImGui.SeparatorText(Loc.T("Repair an older export"));
-        if (Environment.GetEnvironmentVariable("SF6_UI_REPAIR") is not null) ImGui.SetScrollHereY(0);   // tests (--uishot tools): scrolled to here
+        if (_scrollToRepair || Environment.GetEnvironmentVariable("SF6_UI_REPAIR") is not null) { ImGui.SetScrollHereY(0); _scrollToRepair = false; }   // the hint bubble's "Show me"; tests (--uishot tools)
+        if (ImGui.IsItemVisible() && Environment.GetEnvironmentVariable("SF6_UI_REPAIR") is null) CloseRepairHint();   // seen: the bubble isn't needed any more
         ImGui.PushTextWrapPos(0);
-        ImGui.TextColored(Theme.TextDim, Loc.T("For a mod made with Outfit Fusion in an older version of this viewer: when the costume has Havok cloth, the rebuilt mesh can make the character not show up or the cloth stretch in game. This checks a mod and, if it needs it, makes a repaired copy named \"(fixed)\" (folder and zip for Fluffy) in the export folder. The mod you pick is not changed."));
+        ImGui.TextColored(Theme.TextDim, Loc.T("Fixes two things that make a mod black-screen or break in game: scene / user / prefab files made before an SF6 update (their class versions no longer match the game), and meshes rebuilt by Outfit Fusion in an older version of this viewer with the costume's Havok cloth still on. This checks a mod and, if it needs it, makes a repaired copy named \"(fixed)\" (folder and zip for Fluffy) in the export folder. The mod you pick is not changed."));
         ImGui.PopTextWrapPos();
 
         bool busy = _repairPick is not null || _repairTask is not null;

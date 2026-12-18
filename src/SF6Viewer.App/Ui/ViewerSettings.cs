@@ -57,6 +57,8 @@ public sealed class ViewerSettings
     public float PanelWidth { get; set; }
     /// <summary>"Skip this version": no reminder for this release tag</summary>
     public string SkippedVersion { get; set; } = "";
+    /// <summary>The bubble that points at the Tools tab's mod repair was closed (or the repair section was seen)</summary>
+    public bool RepairHintSeen { get; set; }
 
     private static string FilePath => Path.Combine(AppContext.BaseDirectory, "viewer_settings.json");
 

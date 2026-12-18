@@ -530,8 +530,9 @@ public sealed partial class ViewerApp : IDisposable
                 if (Theme.Tab(Loc.T("Motion") + "##tmot", TabFlags("motion"))) { Scroll("m", () => { _anim.DrawUi(_vfs, _model.Skeleton); DrawPhysics(); }); ImGui.EndTabItem(); }
                 if (Theme.Tab(Loc.T("Look") + "##tlook", TabFlags("look"))) { Scroll("l", DrawLook); ImGui.EndTabItem(); }
                 if (Theme.Tab(Loc.T("Edit") + "##trecolor", TabFlags("recolor"))) { Scroll("r", DrawRecolorTab); ImGui.EndTabItem(); recolorOpen = true; }
-                if (Theme.Tab(Loc.T("Tools") + "##ttools", _vfs is null && ForceTab is null ? ImGuiTabItemFlags.SetSelected : TabFlags("tools")))
-                { Scroll("t", DrawTools); ImGui.EndTabItem(); }
+                bool toolsOpen = Theme.Tab(Loc.T("Tools") + "##ttools", _vfs is null && ForceTab is null ? ImGuiTabItemFlags.SetSelected : TabFlags("tools"));
+                _toolsTab = (ImGui.GetItemRectMin(), ImGui.GetItemRectMax(), toolsOpen);
+                if (toolsOpen) { Scroll("t", DrawTools); ImGui.EndTabItem(); }
             }
             if (!recolorOpen && !fusionOpen) _model.Highlight = null;
             if (!recolorOpen) _model.HighlightSlot = -1;
@@ -555,6 +556,7 @@ public sealed partial class ViewerApp : IDisposable
         DrawViewportOverlay(panelW);
         UpdateErase();
         UpdatePaint(ImGui.GetIO().DeltaTime);
+        if (!EditorMode) DrawRepairHint();
         if (!EditorMode) Updater.DrawPrompt(_settings);
         DrawCrashNotice();
     }

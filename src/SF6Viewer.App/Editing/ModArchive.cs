@@ -22,6 +22,23 @@ public static class ModArchive
         return a.Entries.Where(e => !e.IsDirectory && !string.IsNullOrEmpty(e.Key)).Select(e => e.Key!.Replace("\\", "/")).ToList();
     }
 
+    /// <summary>The paths and bytes of the archive's files whose path matches, without unpacking the rest</summary>
+    public static List<(string Path, byte[] Data)> Read(string archive, Func<string, bool> match)
+    {
+        var list = new List<(string, byte[])>();
+        using var a = ArchiveFactory.OpenArchive(archive);
+        foreach (var e in a.Entries)
+        {
+            if (e.IsDirectory || string.IsNullOrEmpty(e.Key)) continue;
+            string p = e.Key.Replace("\\", "/");
+            if (!match(p)) continue;
+            using var ms = new MemoryStream();
+            using (var s = e.OpenEntryStream()) s.CopyTo(ms);
+            list.Add((p, ms.ToArray()));
+        }
+        return list;
+    }
+
     public static void Extract(string archive, string folder)
     {
         var root = Path.GetFullPath(folder);

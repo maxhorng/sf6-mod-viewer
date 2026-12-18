@@ -41,17 +41,27 @@ public static class ExportRepair
     {
         var mods = ModsIn(folder);
         log(string.Format(loc("Checking {0} mods in {1}..."), mods.Count, folder));
+        using var game = vfs.CreateVanillaView();
+        var crc = new RszCrcFix(game);
+        // First pass: which classes only changed their CRC (proven by files that match the game's but for it), so an
+        // edited scene in another mod can be fixed whatever the order
+        for (int i = 0; i < mods.Count; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            progress?.Invoke(0.3 * i / mods.Count);
+            try { MayNeedRepair(mods[i], crc); } catch { }
+        }
         int repaired = 0, done = 0, failed = 0;
         var zips = new List<string>();
         for (int i = 0; i < mods.Count; i++)
         {
             ct.ThrowIfCancellationRequested();
-            progress?.Invoke((double)i / mods.Count);
+            progress?.Invoke(0.3 + 0.7 * i / mods.Count);
             string name = Path.GetFileName(mods[i].TrimEnd('/', '\\'));
             var lines = new List<string>();
             try
             {
-                var r = Repair(vfs, mods[i], exportsDir, lines.Add, loc, skipDone: true);
+                var r = Repair(vfs, mods[i], exportsDir, lines.Add, loc, skipDone: true, crc: crc);
                 if (r is { Repaired: true, Zip: { } z }) { repaired++; zips.Add(z); log(name + ": " + lines.LastOrDefault()); }
                 else if (r.AlreadyDone) done++;
             }
@@ -61,36 +71,59 @@ public static class ExportRepair
         return new(mods.Count, repaired, done, failed, zips);
     }
 
-    /// <summary>Whether a mod can need a repair at all (Outfit Fusion pieces and a mesh), from its file list only: most
-    /// mods are ruled out without unpacking them</summary>
-    public static bool MayNeedRepair(string source)
+    /// <summary>Whether a mod can need a repair at all: Outfit Fusion pieces and a mesh (from its file list), or a .scn /
+    /// .user / .pfb with a class version from before a game update (only those files are read). Most mods are ruled out
+    /// without unpacking them.</summary>
+    public static bool MayNeedRepair(string source, RszCrcFix crc)
     {
-        IEnumerable<string> files = Directory.Exists(source)
+        bool isDir = Directory.Exists(source);
+        IEnumerable<string> files = isDir
             ? Directory.EnumerateFiles(source, "*", SearchOption.AllDirectories).Select(f => Path.GetRelativePath(source, f).Replace(Path.DirectorySeparatorChar, '/'))
             : ModArchive.List(source);
-        bool fusion = false, mesh = false;
+        bool fusion = false, mesh = false, rsz = false;
         foreach (var f in files)
         {
             fusion |= f.Contains("/mvfusion/", StringComparison.OrdinalIgnoreCase);
             mesh |= f.Contains(".mesh.", StringComparison.OrdinalIgnoreCase);
+            rsz |= RszCrcFix.RszPath.IsMatch(f) && Natives(f) is not null;
             if (fusion && mesh) return true;
         }
-        return false;
+        if (!rsz) return false;
+        var rszFiles = isDir
+            ? Directory.EnumerateFiles(source, "*", SearchOption.AllDirectories)
+                .Select(f => (Path: Path.GetRelativePath(source, f).Replace(Path.DirectorySeparatorChar, '/'), File: f))
+                .Where(x => RszCrcFix.RszPath.IsMatch(x.Path) && Natives(x.Path) is not null)
+                .Select(x => (x.Path, Data: File.ReadAllBytes(x.File)))
+            : ModArchive.Read(source, p => RszCrcFix.RszPath.IsMatch(p) && Natives(p) is not null);
+        bool any = false;
+        foreach (var (path, data) in rszFiles) any |= crc.Check(Natives(path)!, data).Fixable;   // all of them: Check learns safe classes
+        return any;
+    }
+
+    /// <summary>The natives/... game path of a file in a mod (any folders before natives dropped), or null</summary>
+    private static string? Natives(string path)
+    {
+        string p = "/" + path.Replace('\\', '/');
+        int i = p.IndexOf("/natives/", StringComparison.OrdinalIgnoreCase);
+        return i < 0 ? null : p[(i + 1)..];
     }
 
     /// <summary>Checks a mod folder or archive and, when it needs it, writes the repaired copy under <paramref name="exportsDir"/>.
-    /// With <paramref name="skipDone"/> a mod whose "(fixed)" copy is already there is left alone (repairing many mods again).</summary>
-    public static Result Repair(GameFileSystem vfs, string source, string exportsDir, Action<string> log, Func<string, string> loc, bool skipDone = false)
+    /// With <paramref name="skipDone"/> a mod whose earlier "(fixed)" copy is there and checks out by its content is left alone.</summary>
+    public static Result Repair(GameFileSystem vfs, string source, string exportsDir, Action<string> log, Func<string, string> loc, bool skipDone = false,
+        RszCrcFix? crc = null)
     {
+        using var ownGame = crc is null ? vfs.CreateVanillaView() : null;
+        crc ??= new RszCrcFix(ownGame!);
         string? temp = null;
         string? outDir = null;
         bool keep = false;
         try
         {
             string src = source.TrimEnd('/', '\\');
-            if ((File.Exists(src) || Directory.Exists(src)) && !MayNeedRepair(src))
+            if ((File.Exists(src) || Directory.Exists(src)) && !MayNeedRepair(src, crc))
             {
-                log(loc("Nothing to repair: no part rebuilt by Outfit Fusion has the game's Havok cloth still on."));
+                log(loc("Nothing to repair: no Havok cloth left on over a fused mesh, and no file with class versions from before a game update."));
                 return new(false, null, null);
             }
             if (File.Exists(src) && ModArchive.IsArchive(src))
@@ -110,19 +143,16 @@ public static class ExportRepair
 
             string baseName = ModInfoName(Path.Combine(content, "modinfo.ini"))
                 ?? (temp is not null ? Path.GetFileNameWithoutExtension(source) : Path.GetFileName(source.TrimEnd('/', '\\')));
-            string fixedName = baseName.EndsWith("(fixed)", StringComparison.OrdinalIgnoreCase) ? baseName : baseName + " (fixed)";
+            string fixedName = FixedName(baseName);
             string folderName = string.Concat(fixedName.Select(c => Path.GetInvalidFileNameChars().Contains(c) ? '_' : c)).Trim();
             Directory.CreateDirectory(exportsDir);
             outDir = Path.Combine(exportsDir, folderName);
-            if (skipDone && (Directory.Exists(outDir) || File.Exists(outDir + ".zip")))
-            {
-                log(string.Format(loc("Already repaired earlier: {0}"), outDir + ".zip"));
-                string done = outDir;
-                outDir = null;   // an earlier result: kept as it is
-                return new(false, done, done + ".zip", AlreadyDone: true);
-            }
+            var earlierCopies = new List<string>();
             for (int n = 2; Directory.Exists(outDir) || File.Exists(outDir + ".zip"); n++)
+            {
+                earlierCopies.Add(outDir);
                 outDir = Path.Combine(exportsDir, $"{folderName} ({n})");   // never over an earlier result
+            }
             CopyTree(content, outDir);
 
             int repaired = 0;
@@ -133,12 +163,19 @@ public static class ExportRepair
                     log(string.Format(loc("{0}: files inside a .pak can't be checked."), Rel(outDir, root)));
                     continue;
                 }
-                repaired += RepairRoot(vfs, root, s => log(Rel(outDir, root) is { Length: > 0 } r ? r + ": " + s : s), loc);
+                repaired += RepairRoot(vfs, root, s => log(Rel(outDir, root) is { Length: > 0 } r ? r + ": " + s : s), loc, crc: crc);
             }
             if (repaired == 0)
             {
-                log(loc("Nothing to repair: no part rebuilt by Outfit Fusion has the game's Havok cloth still on."));
+                log(loc("Nothing to repair: no Havok cloth left on over a fused mesh, and no file with class versions from before a game update."));
                 return new(false, null, null);
+            }
+            // Repairing many again: an earlier "(fixed)" copy that checks out (by its content, not its name) is kept and
+            // this one dropped. The mod being checked is never its own earlier copy.
+            if (skipDone && earlierCopies.FirstOrDefault(e => !SamePath(e, source) && !SamePath(e + ".zip", source) && IsRepairedCopy(vfs, e, loc, crc)) is { } earlier)
+            {
+                log(string.Format(loc("Already repaired earlier: {0}"), earlier + ".zip"));
+                return new(false, earlier, earlier + ".zip", AlreadyDone: true);   // the finally removes this run's copy
             }
 
             foreach (var ini in Directory.EnumerateFiles(outDir, "modinfo.ini", SearchOption.AllDirectories))
@@ -157,10 +194,37 @@ public static class ExportRepair
         }
     }
 
-    /// <summary>Repairs one mod folder (the one holding natives) in place. Returns the number of parts repaired.</summary>
-    public static int RepairRoot(GameFileSystem vfs, string root, Action<string> log, Func<string, string> loc)
+    private static bool SamePath(string a, string b) =>
+        string.Equals(Path.GetFullPath(a).TrimEnd('/', '\\'), Path.GetFullPath(b).TrimEnd('/', '\\'), StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>An earlier "(fixed)" copy (folder, else its zip) that exists and needs no repair by its content</summary>
+    private static bool IsRepairedCopy(GameFileSystem vfs, string earlier, Func<string, string> loc, RszCrcFix crc)
+    {
+        string? temp = null;
+        try
+        {
+            string dir = earlier;
+            if (!Directory.Exists(dir))
+            {
+                if (!File.Exists(earlier + ".zip")) return false;
+                temp = Path.Combine(Path.GetTempPath(), "sf6viewer_repair_" + Guid.NewGuid().ToString("N"));
+                ModArchive.Extract(earlier + ".zip", temp);
+                dir = temp;
+            }
+            var roots = ModPatch.Options(dir).Where(r => Directory.Exists(Path.Combine(r, "natives"))).ToList();
+            return roots.Count > 0 && roots.All(r => RepairRoot(vfs, r, _ => { }, loc, write: false, crc: crc) == 0);
+        }
+        catch { return false; }
+        finally { if (temp is not null) try { Directory.Delete(temp, true); } catch { } }
+    }
+
+    /// <summary>Repairs one mod folder (the one holding natives) in place. Returns the number of parts repaired (with
+    /// <paramref name="write"/> false: that would be repaired; nothing is written).</summary>
+    public static int RepairRoot(GameFileSystem vfs, string root, Action<string> log, Func<string, string> loc, bool write = true,
+        RszCrcFix? crc = null)
     {
         using var game = vfs.CreateVanillaView();
+        crc ??= new RszCrcFix(game);
         using var view = vfs.CreateOverlayView([root], vanillaBase: true);
         string natives = Path.Combine(root, "natives");
         int repaired = 0;
@@ -218,6 +282,7 @@ public static class ExportRepair
             int dead = deadBones.Count;
             int moved = HavokClothFix.FollowNearest(part.Mesh, deadBones);
             if (moved == 0) continue;
+            if (!write) { repaired++; continue; }
 
             File.WriteAllBytes(file, MeshWriter.Write(part.Mesh));
             foreach (var (up, d) in turnOff)
@@ -228,6 +293,24 @@ public static class ExportRepair
             }
             log(string.Format(loc("{0}: rebuilt mesh ({1:N0} vertices, the game's has {2:N0}); Havok cloth switched off, {3} cloth-only bones, {4:N0} vertices re-skinned."),
                 label, modVerts, gameVerts, dead, moved));
+            repaired++;
+        }
+
+        // .scn / .user / .pfb with class versions (CRCs) from before a game update: the game black-screens on them
+        foreach (var file in Directory.EnumerateFiles(natives, "*", SearchOption.AllDirectories).Order(StringComparer.OrdinalIgnoreCase))
+        {
+            string rel = Path.GetRelativePath(root, file).Replace(Path.DirectorySeparatorChar, '/');
+            if (!RszCrcFix.RszPath.IsMatch(rel)) continue;
+            var data = File.ReadAllBytes(file);
+            var (stale, fixable) = crc.Check(rel, data);
+            if (stale.Count == 0) continue;
+            if (!fixable)
+            {
+                log(string.Format(loc("{0}: made for an older game version with a different layout; left as it is (it may need an update from its author)."), Path.GetFileName(rel)));
+                continue;
+            }
+            if (write && crc.Fix(rel, data) is { } fixedData) File.WriteAllBytes(file, fixedData);
+            log(string.Format(loc("{0}: class versions updated to the current game ({1})."), Path.GetFileName(rel), string.Join(", ", stale.Select(t => t.ToString("x8")))));
             repaired++;
         }
         return repaired;
@@ -244,6 +327,18 @@ public static class ExportRepair
         return null;
     }
 
+    private static readonly Regex FixedSuffix = new(@"\s*\(fixed(?:\s+(\d+))?\)\s*$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    /// <summary>The repaired mod's name: "X" -> "X (fixed)", "X (fixed)" -> "X (fixed 2)", "X (fixed 2)" -> "X (fixed 3)",
+    /// so it never has the name of the mod it repairs (in Fluffy both can be told apart)</summary>
+    public static string FixedName(string name)
+    {
+        var m = FixedSuffix.Match(name);
+        if (!m.Success) return name + " (fixed)";
+        int n = m.Groups[1].Success ? int.Parse(m.Groups[1].Value) : 1;
+        return name[..m.Index] + $" (fixed {n + 1})";
+    }
+
     private static void RenameModInfo(string ini)
     {
         var lines = File.ReadAllLines(ini);
@@ -253,8 +348,8 @@ public static class ExportRepair
             int eq = lines[i].IndexOf('=');
             if (eq <= 0 || !lines[i][..eq].Trim().Equals("name", StringComparison.OrdinalIgnoreCase)) continue;
             string v = lines[i][(eq + 1)..].Trim();
-            if (v.Length == 0 || v.EndsWith("(fixed)", StringComparison.OrdinalIgnoreCase)) continue;
-            lines[i] = lines[i][..(eq + 1)] + v + " (fixed)";
+            if (v.Length == 0) continue;
+            lines[i] = lines[i][..(eq + 1)] + FixedName(v);
             changed = true;
         }
         if (changed) File.WriteAllLines(ini, lines);
