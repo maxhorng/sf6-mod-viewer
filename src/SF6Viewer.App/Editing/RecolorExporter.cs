@@ -1043,7 +1043,7 @@ public static class RecolorExporter
     private static string ScenePath(int ch, int n) => $"natives/stm/product/charparam/esf/esf{ch:000}/esf{ch:000}v{n:00}.scn.20";
 
     /// <summary>The scene of costume <paramref name="co"/>: usually v(co-1), else the one whose body mesh is the costume's.</summary>
-    private static string? FindScene(GameFileSystem vfs, int ch, int co)
+    internal static string? FindScene(GameFileSystem vfs, int ch, int co)
     {
         string body = $"esf/esf{ch:000}/{co:000}/01/";
         foreach (int n in new[] { co - 1 }.Concat(Enumerable.Range(0, CostumeScanner.MaxCostume + 1)).Where(n => n >= 0).Distinct())
@@ -1186,7 +1186,7 @@ public static class RecolorExporter
     }
 
     /// <summary>Replaces an ASCII text stored as UTF-16 (case-insensitive, same length) everywhere in <paramref name="d"/></summary>
-    private static int ReplaceUtf16(byte[] d, string from, string to)
+    internal static int ReplaceUtf16(byte[] d, string from, string to)
     {
         if (from.Length != to.Length) throw new ArgumentException("same length only");
         int n = 0, len = from.Length * 2;

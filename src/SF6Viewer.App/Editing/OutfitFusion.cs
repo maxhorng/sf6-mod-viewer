@@ -89,11 +89,17 @@ public static class OutfitFusion
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     /// <summary>Loads one part (e.g. 1 = Body, 2 = Hair) from a VFS view for fusion.</summary>
-    public static FusionSourcePart? LoadPart(GameFileSystem vfs, int character, int costume, int partNumber, out string? error)
+    public static FusionSourcePart? LoadPart(GameFileSystem vfs, int character, int costume, int partNumber, out string? error,
+        string? meshPathOverride = null, string? mdfPathOverride = null)
     {
         error = null;
-        string meshPath = CostumeScanner.MeshPath(character, costume, partNumber);
+        string meshPath = meshPathOverride ?? CostumeScanner.MeshPath(character, costume, partNumber);
         var meshLoc = vfs.Locate(meshPath);
+        // A part the costume borrows (000's shared hair, or another costume's head): the one its scene loads
+        if (meshLoc is null && meshPathOverride is null && costume != 0
+            && CostumeScanner.Resolve(vfs, character, costume).FirstOrDefault(cp => cp.Label.StartsWith($"{partNumber:00} ")) is { } borrowed
+            && !borrowed.MeshPath.Equals(meshPath, StringComparison.OrdinalIgnoreCase))
+            return LoadPart(vfs, character, costume, partNumber, out error, borrowed.MeshPath, borrowed.MdfPath ?? Sf6Paths.MdfForMesh(borrowed.MeshPath));
         if (meshLoc is null)
         {
             error = $"Missing mesh: {Path.GetFileName(meshPath)}";
@@ -106,7 +112,7 @@ public static class OutfitFusion
             return null;
         }
 
-        string mdfPath = CostumeScanner.MdfPath(character, costume, partNumber);
+        string mdfPath = mdfPathOverride ?? CostumeScanner.MdfPath(character, costume, partNumber);
         byte[]? mdfBytes = vfs.ReadFile(mdfPath);
         if (mdfBytes is null)
         {
@@ -355,7 +361,32 @@ public static class OutfitFusion
         // (mvfusion), so they export like a mod's. Only their own cloth simulation stays behind (see the Havok note below)
         if (officialFromOtherFighter)
             warnings.Add("Uses another fighter's official costume: the export uses that costume's textures from the game, so it must be owned for it to show in game.");
+        // Hair or head only: the rest of the costume (its body and its scene) is the edited one's, so the export stays in
+        // its slot even when every hair piece comes from another costume (that costume's own slot already has that hair)
+        if (sourceA.PartNumber != 1 && !crossCharacter && requiredExportSlot is int lockedTo && lockedTo != costume)
+        {
+            requiredExportSlot = sourceA.IsOfficialMesh || officialCostumes.Count > 0 ? costume : null;
+            slotLockError = null;
+        }
         int effectiveExportSlot = requiredExportSlot ?? costume;
+
+        // Source A's part borrowed from another costume (000's shared hair): the result is written at this costume's own
+        // paths and its scene is pointed there, so the shared part (and every other costume using it) stays as it is
+        string? borrowedPrefix = null;
+        {
+            var bm = Regex.Match(sourceA.MeshPath.Replace('\\', '/'), @"esf(\d{3})/(\d{3})/(\d{2})/esf\d{3}_\d{3}_\d{2}\.mesh", RegexOptions.IgnoreCase);
+            if (bm.Success && int.Parse(bm.Groups[1].Value) == character && int.Parse(bm.Groups[2].Value) != costume)
+            {
+                borrowedPrefix = $"esf{character:000}/{bm.Groups[2].Value}/{bm.Groups[3].Value}/esf{character:000}_{bm.Groups[2].Value}_{bm.Groups[3].Value}";
+                sourceA = new FusionSourcePart
+                {
+                    Character = sourceA.Character, Costume = costume, PartNumber = sourceA.PartNumber,
+                    MeshPath = CostumeScanner.MeshPath(character, costume, sourceA.PartNumber),
+                    MdfPath = CostumeScanner.MdfPath(character, costume, sourceA.PartNumber),
+                    Mesh = sourceA.Mesh, RawMaterials = sourceA.RawMaterials, IsOfficialMesh = sourceA.IsOfficialMesh, Materials = sourceA.Materials,
+                };
+            }
+        }
 
         // Load Source A & Source B color presets so cross-costume / renamed Source B clothes keep their full colors
         bool crossCostumePreview = crossCharacter || sourceB.Costume != costume;
@@ -570,6 +601,16 @@ public static class OutfitFusion
         DisableHavokCloth(baseVfs, sourceBVfs, character, costume, sourceA, sourceB, mergedMesh, memoryFiles, warnings);
         memoryFiles[sourceA.MeshPath] = MeshWriter.Write(mergedMesh);
         memoryFiles[sourceA.MdfPath] = Mdf2Writer.Write(mergedMdfMats);
+        if (borrowedPrefix is not null)
+        {
+            string ownPrefix = $"esf{character:000}/{costume:000}/{sourceA.PartNumber:00}/esf{character:000}_{costume:000}_{sourceA.PartNumber:00}";
+            string? scenePath = RecolorExporter.FindScene(baseVfs, character, costume);
+            byte[]? scene = scenePath is not null && baseVfs.ReadFile(scenePath) is { } sb ? (byte[])sb.Clone() : null;
+            if (scene is not null && RecolorExporter.ReplaceUtf16(scene, borrowedPrefix, ownPrefix) > 0)
+                memoryFiles[scenePath!] = scene;
+            else
+                warnings.Add("This costume shares this part with other costumes and its scene file could not be pointed at its own copy, so in game it may keep showing the shared one.");
+        }
 
         bool usedSecondaryPhysics = false;
         if (useBPhysics && FindChainBytes(sourceBVfs, sourceB.MeshPath, sourceB.Mesh) is { } bChainBytes)
