@@ -248,7 +248,9 @@ public sealed class MaterialEditStore
         return d;
     }
 
-    public void MarkChanged() => _dirty = true;
+    public void MarkChanged() { _dirty = true; Revision++; }
+    /// <summary>Counts the changes of this run (real mode follows them)</summary>
+    public int Revision { get; private set; }
 
     /// <summary>Called every frame: writes the file at most once a second while something changed.</summary>
     public void SaveIfChanged(bool force = false)

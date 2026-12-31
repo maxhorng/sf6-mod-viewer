@@ -63,6 +63,8 @@ public sealed class MotionClip
     public float FrameCount;
     public float FrameRate = 60;
     public int MotionId = -1;
+    /// <summary>Number of the clip's motion list in its motion bank (facial clips)</summary>
+    public uint Bank;
     public List<BoneAnim> Bones = [];
     /// <summary>
     /// 0 = the clip's own fighter. Above 0: a clip of another fighter played on this one (desktop pet). Only its

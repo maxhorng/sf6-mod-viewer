@@ -13,7 +13,8 @@ namespace SF6Viewer.App.Editing;
 /// </summary>
 public static class ExportRepair
 {
-    public sealed record Result(bool Repaired, string? Folder, string? Zip, bool AlreadyDone = false);
+    /// <param name="Needs">Other mods that hold textures this one uses: it only works with them installed</param>
+    public sealed record Result(bool Repaired, string? Folder, string? Zip, bool AlreadyDone = false, string? Needs = null);
 
     private static readonly Regex MeshRx = new(@"^natives/stm/product/model/esf/esf(\d{3})/(\d{3})/(\d{2})/esf\1_\2_\3\.mesh\.\d+$",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
@@ -51,6 +52,7 @@ public static class ExportRepair
             progress?.Invoke(0.3 * i / mods.Count);
             try { MayNeedRepair(mods[i], crc); } catch { }
         }
+        var others = OtherMods(mods);
         int repaired = 0, done = 0, failed = 0;
         var zips = new List<string>();
         for (int i = 0; i < mods.Count; i++)
@@ -61,9 +63,10 @@ public static class ExportRepair
             var lines = new List<string>();
             try
             {
-                var r = Repair(vfs, mods[i], exportsDir, lines.Add, loc, skipDone: true, crc: crc);
+                var r = Repair(vfs, mods[i], exportsDir, lines.Add, loc, skipDone: true, crc: crc, others: others);
                 if (r is { Repaired: true, Zip: { } z }) { repaired++; zips.Add(z); log(name + ": " + lines.LastOrDefault()); }
                 else if (r.AlreadyDone) done++;
+                if (r.Needs is { } needs) log(name + ": " + string.Format(loc("uses textures of another mod; install it together with {0}"), needs));
             }
             catch (Exception ex) { failed++; log(name + ": " + string.Format(loc("Failed: {0}"), ex.GetBaseException().Message)); }
         }
@@ -71,37 +74,61 @@ public static class ExportRepair
         return new(mods.Count, repaired, done, failed, zips);
     }
 
+    /// <summary>Game path of a texture → the mod that has it, for the mods that lie together in one folder</summary>
+    private static Dictionary<string, string> OtherMods(IEnumerable<string> mods)
+    {
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var m in mods)
+            try
+            {
+                foreach (var f in FilesOf(m))
+                    if ((f.Contains(".tex.", StringComparison.OrdinalIgnoreCase) || f.Contains(".gpbf.", StringComparison.OrdinalIgnoreCase)) && Natives(f) is { } n)
+                        map.TryAdd(n, Path.GetFileName(m.TrimEnd('/', '\\')));
+            }
+            catch { }   // not readable: reported when it is checked itself
+        return map;
+    }
+
+    private static List<string> FilesOf(string source) => Directory.Exists(source)
+        ? Directory.EnumerateFiles(source, "*", SearchOption.AllDirectories).Select(f => Path.GetRelativePath(source, f).Replace(Path.DirectorySeparatorChar, '/')).ToList()
+        : ModArchive.List(source);
+
     /// <summary>Whether a mod can need a repair at all: Outfit Fusion pieces and a mesh (from its file list), or a .scn /
-    /// .user / .pfb with a class version from before a game update (only those files are read). Most mods are ruled out
+    /// .user / .pfb with a class version from before a game update, or a material with a missing texture (only those files are read). Most mods are ruled out
     /// without unpacking them.</summary>
     public static bool MayNeedRepair(string source, RszCrcFix crc)
     {
         bool isDir = Directory.Exists(source);
-        IEnumerable<string> files = isDir
-            ? Directory.EnumerateFiles(source, "*", SearchOption.AllDirectories).Select(f => Path.GetRelativePath(source, f).Replace(Path.DirectorySeparatorChar, '/'))
-            : ModArchive.List(source);
-        bool fusion = false, mesh = false, rsz = false;
+        var files = FilesOf(source);
+        bool fusion = false, mesh = false, rsz = false, mdf = false;
+        bool pak = files.Any(f => f.EndsWith(".pak", StringComparison.OrdinalIgnoreCase));   // what's in it isn't known, so nothing counts as missing
         foreach (var f in files)
         {
             fusion |= f.Contains("/mvfusion/", StringComparison.OrdinalIgnoreCase);
             mesh |= f.Contains(".mesh.", StringComparison.OrdinalIgnoreCase);
             rsz |= RszCrcFix.RszPath.IsMatch(f) && Natives(f) is not null;
+            mdf |= !pak && IsMdf(f);
             if (fusion && mesh) return true;
         }
-        if (!rsz) return false;
+        if (!rsz && !mdf) return false;
+        bool Wanted(string p) => Natives(p) is not null && (RszCrcFix.RszPath.IsMatch(p) || !pak && IsMdf(p));
         var rszFiles = isDir
             ? Directory.EnumerateFiles(source, "*", SearchOption.AllDirectories)
                 .Select(f => (Path: Path.GetRelativePath(source, f).Replace(Path.DirectorySeparatorChar, '/'), File: f))
-                .Where(x => RszCrcFix.RszPath.IsMatch(x.Path) && Natives(x.Path) is not null)
+                .Where(x => Wanted(x.Path))
                 .Select(x => (x.Path, Data: File.ReadAllBytes(x.File)))
-            : ModArchive.Read(source, p => RszCrcFix.RszPath.IsMatch(p) && Natives(p) is not null);
+            : ModArchive.Read(source, Wanted);
         bool any = false;
-        foreach (var (path, data) in rszFiles) any |= crc.Check(Natives(path)!, data).Fixable;   // all of them: Check learns safe classes
+        var use = new MissingTextureFix.Sources(crc.Game, MissingTextureFix.OwnFiles(files));
+        foreach (var (path, data) in rszFiles)   // all of them: Check learns safe classes
+            any |= IsMdf(path) ? MissingTextureFix.Check(data, use).Any : crc.Check(Natives(path)!, data).Fixable;
         return any;
     }
 
+    private static bool IsMdf(string path) => path.Contains(".mdf2.", StringComparison.OrdinalIgnoreCase);
+
     /// <summary>The natives/... game path of a file in a mod (any folders before natives dropped), or null</summary>
-    private static string? Natives(string path)
+    internal static string? Natives(string path)
     {
         string p = "/" + path.Replace('\\', '/');
         int i = p.IndexOf("/natives/", StringComparison.OrdinalIgnoreCase);
@@ -111,7 +138,7 @@ public static class ExportRepair
     /// <summary>Checks a mod folder or archive and, when it needs it, writes the repaired copy under <paramref name="exportsDir"/>.
     /// With <paramref name="skipDone"/> a mod whose earlier "(fixed)" copy is there and checks out by its content is left alone.</summary>
     public static Result Repair(GameFileSystem vfs, string source, string exportsDir, Action<string> log, Func<string, string> loc, bool skipDone = false,
-        RszCrcFix? crc = null)
+        RszCrcFix? crc = null, IReadOnlyDictionary<string, string>? others = null)
     {
         using var ownGame = crc is null ? vfs.CreateVanillaView() : null;
         crc ??= new RszCrcFix(ownGame!);
@@ -123,7 +150,7 @@ public static class ExportRepair
             string src = source.TrimEnd('/', '\\');
             if ((File.Exists(src) || Directory.Exists(src)) && !MayNeedRepair(src, crc))
             {
-                log(loc("Nothing to repair: no Havok cloth left on over a fused mesh, and no file with class versions from before a game update."));
+                log(loc("Nothing to repair: no Havok cloth left on over a fused mesh, no file with class versions from before a game update, and no missing textures."));
                 return new(false, null, null);
             }
             if (File.Exists(src) && ModArchive.IsArchive(src))
@@ -155,6 +182,14 @@ public static class ExportRepair
             }
             CopyTree(content, outDir);
 
+            // Textures of the mod's other options, of the mods next to it and of installed ones are not missing
+            string ownName = Path.GetFileName(source.TrimEnd('/', '\\'));
+            others ??= !SamePath(source, outDir) && Path.GetDirectoryName(Path.GetFullPath(source.TrimEnd('/', '\\'))) is { } around ? OtherMods(ModsIn(around)) : null;
+            var use = Directory.EnumerateFiles(outDir, "*.pak", SearchOption.AllDirectories).Any() ? null
+                : new MissingTextureFix.Sources(crc.Game, MissingTextureFix.OwnFiles(FilesOf(outDir)),
+                    p => others?.GetValueOrDefault(p) is { } o && o != ownName ? o : vfs.Locate(p) is { } l && vfs.IsModFile(l) ? loc("a mod installed in the game") : null);
+            var needs = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+
             int repaired = 0;
             foreach (var root in ModPatch.Options(outDir))
             {
@@ -163,19 +198,21 @@ public static class ExportRepair
                     log(string.Format(loc("{0}: files inside a .pak can't be checked."), Rel(outDir, root)));
                     continue;
                 }
-                repaired += RepairRoot(vfs, root, s => log(Rel(outDir, root) is { Length: > 0 } r ? r + ": " + s : s), loc, crc: crc);
+                repaired += RepairRoot(vfs, root, s => log(Rel(outDir, root) is { Length: > 0 } r ? r + ": " + s : s), loc, crc: crc, use: use, needs: needs);
             }
+            string? need = needs.Count > 0 ? string.Join(", ", needs) : null;
+            if (need is not null) log(string.Format(loc("uses textures of another mod; install it together with {0}"), need));
             if (repaired == 0)
             {
-                log(loc("Nothing to repair: no Havok cloth left on over a fused mesh, and no file with class versions from before a game update."));
-                return new(false, null, null);
+                log(loc("Nothing to repair: no Havok cloth left on over a fused mesh, no file with class versions from before a game update, and no missing textures."));
+                return new(false, null, null, Needs: need);
             }
             // Repairing many again: an earlier "(fixed)" copy that checks out (by its content, not its name) is kept and
             // this one dropped. The mod being checked is never its own earlier copy.
-            if (skipDone && earlierCopies.FirstOrDefault(e => !SamePath(e, source) && !SamePath(e + ".zip", source) && IsRepairedCopy(vfs, e, loc, crc)) is { } earlier)
+            if (skipDone && earlierCopies.FirstOrDefault(e => !SamePath(e, source) && !SamePath(e + ".zip", source) && IsRepairedCopy(vfs, e, loc, crc, use)) is { } earlier)
             {
                 log(string.Format(loc("Already repaired earlier: {0}"), earlier + ".zip"));
-                return new(false, earlier, earlier + ".zip", AlreadyDone: true);   // the finally removes this run's copy
+                return new(false, earlier, earlier + ".zip", AlreadyDone: true, Needs: need);   // the finally removes this run's copy
             }
 
             foreach (var ini in Directory.EnumerateFiles(outDir, "modinfo.ini", SearchOption.AllDirectories))
@@ -185,7 +222,7 @@ public static class ExportRepair
             ZipFile.CreateFromDirectory(outDir, zip, CompressionLevel.Optimal, includeBaseDirectory: true);
             keep = true;
             log(string.Format(loc("Repaired {0} part(s): {1}"), repaired, zip));
-            return new(true, outDir, zip);
+            return new(true, outDir, zip, Needs: need);
         }
         finally
         {
@@ -198,7 +235,7 @@ public static class ExportRepair
         string.Equals(Path.GetFullPath(a).TrimEnd('/', '\\'), Path.GetFullPath(b).TrimEnd('/', '\\'), StringComparison.OrdinalIgnoreCase);
 
     /// <summary>An earlier "(fixed)" copy (folder, else its zip) that exists and needs no repair by its content</summary>
-    private static bool IsRepairedCopy(GameFileSystem vfs, string earlier, Func<string, string> loc, RszCrcFix crc)
+    private static bool IsRepairedCopy(GameFileSystem vfs, string earlier, Func<string, string> loc, RszCrcFix crc, MissingTextureFix.Sources? use)
     {
         string? temp = null;
         try
@@ -212,7 +249,8 @@ public static class ExportRepair
                 dir = temp;
             }
             var roots = ModPatch.Options(dir).Where(r => Directory.Exists(Path.Combine(r, "natives"))).ToList();
-            return roots.Count > 0 && roots.All(r => RepairRoot(vfs, r, _ => { }, loc, write: false, crc: crc) == 0);
+            var own = use is null ? null : use with { Own = MissingTextureFix.OwnFiles(FilesOf(dir)) };
+            return roots.Count > 0 && roots.All(r => RepairRoot(vfs, r, _ => { }, loc, write: false, crc: crc, use: own) == 0);
         }
         catch { return false; }
         finally { if (temp is not null) try { Directory.Delete(temp, true); } catch { } }
@@ -221,7 +259,7 @@ public static class ExportRepair
     /// <summary>Repairs one mod folder (the one holding natives) in place. Returns the number of parts repaired (with
     /// <paramref name="write"/> false: that would be repaired; nothing is written).</summary>
     public static int RepairRoot(GameFileSystem vfs, string root, Action<string> log, Func<string, string> loc, bool write = true,
-        RszCrcFix? crc = null)
+        RszCrcFix? crc = null, MissingTextureFix.Sources? use = null, ISet<string>? needs = null)
     {
         using var game = vfs.CreateVanillaView();
         crc ??= new RszCrcFix(game);
@@ -313,6 +351,9 @@ public static class ExportRepair
             log(string.Format(loc("{0}: class versions updated to the current game ({1})."), Path.GetFileName(rel), string.Join(", ", stale.Select(t => t.ToString("x8")))));
             repaired++;
         }
+
+        // Materials with a texture nobody has: the game waits for it without end
+        if (use is not null) repaired += MissingTextureFix.Run(root, use, log, loc, write, needs);
         return repaired;
     }
 

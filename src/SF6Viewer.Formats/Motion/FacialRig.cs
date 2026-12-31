@@ -87,10 +87,11 @@ public sealed partial class FacialRig
         foreach (var bank in new[] { "fce_battle", "fce_winlose" })
         {
             if (vfs.ReadFile(dir + bank + ".motbank.3") is not { } data) continue;
-            foreach (var path in MotlistsIn(data))
+            foreach (var (id, list) in MotionCatalog.ReadBank(data))
             {
+                var path = $"natives/stm/{list.ToLowerInvariant()}.{MotionCatalog.MotlistVersion}";
                 if (path.Contains("rom.motlist") || path.Contains("rangeofmotion") || !seen.Add(path) || vfs.ReadFile(path) is not { } ml) continue;
-                try { rig._clips.AddRange(MotlistFile.Read(ml).Where(cl => cl.Bones.Count > 0)); }
+                try { foreach (var cl in MotlistFile.Read(ml).Where(cl => cl.Bones.Count > 0)) { cl.Bank = id; rig._clips.Add(cl); } }
                 catch { /* skip a list we can't read */ }
             }
         }

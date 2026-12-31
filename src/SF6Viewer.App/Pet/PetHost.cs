@@ -248,6 +248,7 @@ public static class PetHost
 
         window.Render += dt =>
         {
+            Ui.CrashGuard.Started();
             app.Update();
             if (pet is null && app.HasModel && app.Vfs is not null)
             {

@@ -32,6 +32,10 @@ public sealed class AnimationController
 
     public MotionClip? Clip => _clipIdx >= 0 && _clipIdx < _clips.Count ? _clips[_clipIdx] : null;
     public bool IsLoading => _loading is not null;
+    /// <summary>The facial clip that plays with the clip</summary>
+    public MotionClip? FaceClip => Facial && Clip is { } c ? _face?.Match(c, 0).clip : null;
+    /// <summary>File of the motion list the clip is from</summary>
+    public string? MotlistPath => _motlistIdx >= 0 && _motlistIdx < _motlists.Count ? _motlists[_motlistIdx].Path : null;
 
     /// <summary>Called when the character changes: lists its motion lists and loads the idle one.</summary>
     public void SetCharacter(GameFileSystem vfs, int character)

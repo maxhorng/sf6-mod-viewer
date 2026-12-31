@@ -15,7 +15,8 @@ public sealed record ExportRequest(
     int? TargetCostume = null, IReadOnlyDictionary<int, Dictionary<string, Vector3>>? PresetColors = null,
     bool HasFusion = false, int? FusionRequiredSlot = null, string? FusionSlotLockError = null, int FusionPartNumber = 1,
     bool HasMeshEdits = false,   // erase mode: Vfs holds meshes with erased triangles (memory files)
-    IReadOnlyDictionary<string, PaintLayer>? Paint = null);   // paint mode: "part|material" → its sprayed color
+    IReadOnlyDictionary<string, PaintLayer>? Paint = null,   // paint mode: "part|material" → its sprayed color
+    bool FolderOnly = false);   // real mode: just the files, no zip
 
 /// <summary>Folder = loose files for Fluffy; Pak = one .pak (Fluffy installs it as the newest patch pak, so it wins over
 /// pak-installed mods); Auto = a pak when the costume comes from a pak mod, otherwise a folder</summary>
@@ -246,12 +247,13 @@ public static class RecolorExporter
             }
             (byte[] px, int w, int h)? RegionMask(string? path) => path is not null && regionMasks.TryGetValue(path, out var c) ? c : null;
 
-            // 1. Albedo textures
-            foreach (var group in edited.Where(e => e.Recolors || e.Edit.HasRegionMetal).GroupBy(e => e.Albedo, StringComparer.OrdinalIgnoreCase))
+            // 1. Albedo textures (a few at a time: a 4K one takes about 400 MB)
+            var few = new ParallelOptions { MaxDegreeOfParallelism = GC.GetGCMemoryInfo().TotalAvailableMemoryBytes > 12L << 30 ? 4 : 1 };
+            Parallel.ForEach(edited.Where(e => e.Recolors || e.Edit.HasRegionMetal).GroupBy(e => e.Albedo, StringComparer.OrdinalIgnoreCase), few, group =>
             {
                 Log(string.Format(Loc("Painting {0}..."), Path.GetFileName(group.Key)));
                 var (tex, raw) = ReadTex(vfs, group.Key);
-                if (tex is null) { Log(string.Format(Loc("Texture not found: {0}"), group.Key)); continue; }
+                if (tex is null) { Log(string.Format(Loc("Texture not found: {0}"), group.Key)); return; }
                 int w = tex.Width, h = tex.Height;
                 var rgba = TexDecoder.DecodeRgba32(tex);
 
@@ -328,8 +330,8 @@ public static class RecolorExporter
                 Log(string.Format(Loc("Encoding {0} ({1}x{2})..."), Path.GetFileName(group.Key), w, h));
                 var np = NewPath(group.Key);
                 WriteTex(np, TexWriter.WriteBc7Changed(raw!, tex, rgba, w, h, changed) ?? TexWriter.WriteBc7(raw!, rgba, w, h, srgb: true));
-                replace[group.Key] = np;
-            }
+                lock (replace) replace[group.Key] = np;
+            });
 
             // 1b. Roughness maps (NRRC red) under the color regions with their own gloss, same formula as the material's
             foreach (var group in edited.Where(e => e.Edit.HasRegionGloss)
@@ -375,10 +377,10 @@ public static class RecolorExporter
             // 2. Color masks: cleared under the edited materials, so the preset's colors no longer tint them in game
             var maskUses = edited.Where(e => e.Recolors).SelectMany(e => new[] { (e, path: e.Cmask1), (e, path: e.Cmask2) })
                                  .Where(x => x.path is not null && !x.path.StartsWith("systems/", StringComparison.OrdinalIgnoreCase));
-            foreach (var group in maskUses.GroupBy(x => x.path!, StringComparer.OrdinalIgnoreCase))
+            Parallel.ForEach(maskUses.GroupBy(x => x.path!, StringComparer.OrdinalIgnoreCase), few, group =>
             {
                 var (tex, raw) = ReadTex(vfs, group.Key);
-                if (tex is null) continue;
+                if (tex is null) return;
                 Log(string.Format(Loc("Clearing color mask {0}..."), Path.GetFileName(group.Key)));
                 int w = tex.Width, h = tex.Height;
                 var px = TexDecoder.DecodeRgba32(tex);
@@ -399,8 +401,8 @@ public static class RecolorExporter
                 }
                 var np = NewPath(group.Key);
                 WriteTex(np, TexWriter.WriteBc7Changed(raw!, tex, px, w, h, cleared) ?? TexWriter.WriteBc7(raw!, px, w, h, srgb: tex.Format.IsSrgb()));
-                replace[group.Key] = np;
-            }
+                lock (replace) replace[group.Key] = np;
+            });
 
             // 2b. Alpha maps of see-through / hidden materials:
             //   - Materials that originally bound a placeholder (systems/rendering/NullATOS.tex or NullGray.tex) get a
@@ -750,6 +752,13 @@ public static class RecolorExporter
                     fusionKeepTargetSlotMeta: allowedOfficialFusionTarget, fusionPartNumber: r.FusionPartNumber);
 
             // Every texture the exported materials use must exist (in the export or the game), or the part shows white in game
+            if (MissingTextures(vfs, modDir).Count > 0 && Directory.Exists(Path.Combine(modDir, "natives")))
+            {
+                // the game would wait for such a texture without end
+                var own = MissingTextureFix.OwnFiles(Directory.EnumerateFiles(modDir, "*", SearchOption.AllDirectories).Select(f => Path.GetRelativePath(modDir, f)));
+                if (MissingTextureFix.Run(modDir, new(vfs, own), Log, Loc) > 0)
+                    Log(Loc("If those textures come from another mod, or from an earlier recolor of this costume: install that mod (or turn the recolor off) in Fluffy, press F5 and export again."));
+            }
             foreach (var missing in MissingTextures(vfs, modDir))
                 Log(string.Format(Loc("Warning: {0} is missing; in game that part shows white. If an earlier recolor of this costume is installed, turn it off in Fluffy, press F5 and export again."), missing));
 
@@ -782,6 +791,7 @@ public static class RecolorExporter
             if (shot.Length > 0) ini.AppendLine($"screenshot={shot}");
             File.WriteAllText(Path.Combine(modDir, "modinfo.ini"), ini.ToString());
 
+            if (r.FolderOnly) return new(true, modDir, null, log);
             var zip = modDir + ".zip";
             if (File.Exists(zip)) File.Delete(zip);
             var marker = File.ReadAllText(Path.Combine(modDir, ExportMarker));
@@ -1170,7 +1180,7 @@ public static class RecolorExporter
     }
 
     /// <summary>UTF-16 ASCII strings in a binary file (paths in RSZ data)</summary>
-    private static List<string> Utf16Strings(byte[] d)
+    internal static List<string> Utf16Strings(byte[] d)
     {
         var list = new List<string>();
         var sb = new System.Text.StringBuilder();
@@ -1288,7 +1298,7 @@ public static class RecolorExporter
             used.Add($"{dir}/{stem}_chain.chain.52");
             if (dir.LastIndexOf('/') is int up and > 0) used.Add($"{dir[..up]}/{stem}_chain.chain.52");
         }
-        for (int c = 1; c <= 10; c++) used.Add(SF6Viewer.Formats.Rsz.CostumeColorPreset.PresetPath(ch, co, c));
+        for (int c = 0; c <= 30; c++) used.Add(SF6Viewer.Formats.Rsz.CostumeColorPreset.PresetPath(ch, co, c));
         // Everything else in the costume's own folders (physics chains, color presets, extra meshes)
         // (shared textures were handled above; only own-folder files are copied at their own paths)
         foreach (var folder in new[] { $"natives/stm/product/model/esf/esf{ch:000}/{co:000}", $"natives/stm/streaming/product/model/esf/esf{ch:000}/{co:000}" })

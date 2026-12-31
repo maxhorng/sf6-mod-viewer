@@ -153,6 +153,7 @@ public sealed partial class ViewerApp : IDisposable
         if (_loading is not null) { _status = Loc.T("Still loading. Try again in a moment"); return; }
 
         _settings.GameRoot = root;
+        RealMode.RealModeHost.CleanLeftovers(root);
         _vfs?.Dispose();
         _model.Clear();
         _source = Source.None;
@@ -262,7 +263,7 @@ public sealed partial class ViewerApp : IDisposable
                 case "hard": Environment.FailFast("guard test");  break;
                 case "throw": throw new InvalidOperationException("guard test");
             }
-            try { if (Environment.GetEnvironmentVariable("SF6_GUARD_TEST") == "apply") throw new InvalidDataException("guard test"); _model.Apply(m, _settings.MaxTextureSize); ApplyStoredErase(); ApplyStoredPaint(); }
+            try { if (Environment.GetEnvironmentVariable("SF6_GUARD_TEST") == "apply") throw new InvalidDataException("guard test"); _model.Apply(m, _settings.MaxTextureSize); ApplyStoredErase(); ApplyStoredPaint(); ApplyStoredBodyShape(); }
             catch (Exception ex)
             {
                 // A broken mod file got past the loader: show nothing rather than crash
@@ -387,6 +388,13 @@ public sealed partial class ViewerApp : IDisposable
         if (PetMode && _settings.PetLightRelYaw is float rel) ly = Camera.Yaw + rel;   // the light keeps the angle it had to the viewer's camera
         var lightDir = Vector3.Normalize(new Vector3(MathF.Cos(lp) * MathF.Sin(ly), MathF.Sin(lp), MathF.Cos(lp) * MathF.Cos(ly)));
         var bg = new Vector3(0.11f, 0.12f, 0.14f);
+        if (RealCovers && outFbo == 0)
+        {
+            // The game's picture is over the view: leave the graphics card to it
+            _gl.ClearColor(bg.X, bg.Y, bg.Z, 1);
+            _gl.Clear(ClearBufferMask.ColorBufferBit | ClearBufferMask.DepthBufferBit);
+            return;
+        }
         bool post = (_settings.PostEffects || PetMode) && fbWidth > 0 && fbHeight > 0;
 
         Matrix4x4? lightVP = null;
@@ -542,11 +550,11 @@ public sealed partial class ViewerApp : IDisposable
             if (_pendingTab == requested) _pendingTab = null;
             ImGui.EndTabBar();
         }
-        // Standalone Mod Editor + Desktop Pet launcher cards at the bottom of the main viewer panel
+        // Launcher cards at the bottom: real mode, and in the main viewer the Mod Editor and Desktop Pet
+        ImGui.SetCursorPosY(ImGui.GetWindowHeight() - ImGui.GetStyle().WindowPadding.Y - BottomCardsHeight);
+        DrawRealModeCard();
         if (!EditorMode)
         {
-            float bottomH = EditorCardHeight + PetCardHeight + ImGui.GetStyle().ItemSpacing.Y;
-            ImGui.SetCursorPosY(ImGui.GetWindowHeight() - ImGui.GetStyle().WindowPadding.Y - bottomH);
             DrawEditorCard();
             DrawPetCard();
         }
@@ -554,11 +562,13 @@ public sealed partial class ViewerApp : IDisposable
 
         DrawPanelSplitter(panelW);
         DrawViewportOverlay(panelW);
+        DrawRealBar(panelW);
         UpdateErase();
         UpdatePaint(ImGui.GetIO().DeltaTime);
         if (!EditorMode) DrawRepairHint();
         if (!EditorMode) Updater.DrawPrompt(_settings);
         DrawCrashNotice();
+        DrawRealModeConsent();
     }
 
     /// <summary>The last run died while showing a costume: name it and its mod files, and offer to open it anyway.</summary>
@@ -597,6 +607,7 @@ public sealed partial class ViewerApp : IDisposable
         if (!open) _previousCrash = null;
     }
 
+    private float BottomCardsHeight => RealModeCardHeight + (EditorMode ? 0 : PetCardHeight + EditorCardHeight + ImGui.GetStyle().ItemSpacing.Y * 2);
     private static float EditorCardHeight => 46 * Theme.Scale;
     private static float PetCardHeight => 80 * Theme.Scale;
 
@@ -673,7 +684,7 @@ public sealed partial class ViewerApp : IDisposable
 
     private void Scroll(string id, Action body)
     {
-        float reserve = EditorMode ? 0 : -(PetCardHeight + EditorCardHeight + ImGui.GetStyle().ItemSpacing.Y * 2);
+        float reserve = -(BottomCardsHeight + ImGui.GetStyle().ItemSpacing.Y);
         ImGui.BeginChild("scroll" + id, new Vector2(0, reserve), ImGuiChildFlags.None, ImGuiWindowFlags.None);
         ImGui.PushStyleColor(ImGuiCol.ChildBg, new Vector4(0.12f, 0.125f, 0.145f, 1f));
         body();
@@ -1012,6 +1023,7 @@ public sealed partial class ViewerApp : IDisposable
         bool tpose = _settings.EditTPose;
         if (ImGui.Checkbox(Loc.T("T-pose while editing") + "##edittpose", ref tpose)) { _settings.EditTPose = tpose; _settings.Save(); }
         Theme.HelpTip(Loc.T("While this tab is open the model stands still in a T-pose (arms out), so parts under the arms and between the legs are easy to reach. Untick to play the motion again."));
+        DrawBodyShapeSection();
         DrawEraseSection();
         DrawPaintSection();
 
@@ -1206,15 +1218,16 @@ public sealed partial class ViewerApp : IDisposable
 
     // Per color number: the color preset's slots (cmd_NNN.user.2), the colors the game lets each color number change
     private string? _slotHover;
-    private (int ch, int co, int color, CostumeColorPreset? preset) _slotView = (-1, -1, -1, null);
+    private (int ch, int co, int color, GameFileSystem? vfs, CostumeColorPreset? preset) _slotView = (-1, -1, -1, null, null);
 
     private CostumeColorPreset? CurrentPreset()
     {
         var (ch, co, color) = (_settings.LastCharacter, _settings.LastCostume, _settings.LastColor);
-        if (_slotView.ch == ch && _slotView.co == co && _slotView.color == color) return _slotView.preset;
+        var vfs = ActiveVfs;   // a fusion's presets also list Source B's pieces
+        if (_slotView.ch == ch && _slotView.co == co && _slotView.color == color && ReferenceEquals(_slotView.vfs, vfs)) return _slotView.preset;
         CostumeColorPreset? p = null;
-        try { if (color >= 0 && _vfs?.ReadFile(CostumeColorPreset.PresetPath(ch, co, color)) is { } b) p = CostumeColorPreset.Read(b); } catch (Exception) { }
-        _slotView = (ch, co, color, p);
+        try { if (color >= 0 && vfs?.ReadFile(CostumeColorPreset.PresetPath(ch, co, color)) is { } b) p = CostumeColorPreset.Read(b); } catch (Exception) { }
+        _slotView = (ch, co, color, vfs, p);
         return p;
     }
 
@@ -1522,6 +1535,7 @@ public sealed partial class ViewerApp : IDisposable
             else if (pick.IsFaulted) _status = Loc.F("Folder picker failed: {0}", pick.Exception?.GetBaseException().Message ?? "");
         }
 
+        DrawRealModeSettings();
         ImGui.SeparatorText(Loc.T("Game folder"));
         string root = _settings.GameRoot;
         ImGui.SetNextItemWidth(-1);
@@ -1616,6 +1630,7 @@ public sealed partial class ViewerApp : IDisposable
     public void Dispose()
     {
         _settings.Save();
+        EndRealView();
         ClearFusion(reload: false);
         if (_texHandle != 0) _gl.DeleteTexture(_texHandle);
         _model.Dispose();

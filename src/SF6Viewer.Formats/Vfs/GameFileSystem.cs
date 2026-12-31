@@ -132,13 +132,37 @@ public sealed partial class GameFileSystem : IDisposable
     [GeneratedRegex(@"\.patch_(\d+)\.pak$", RegexOptions.IgnoreCase)]
     private static partial Regex PatchRegex();
 
-    private string LoosePath(string vpath) => Path.Combine(GameRoot, vpath.Replace('/', Path.DirectorySeparatorChar));
+    /// <summary>Where the user's loose file for a path is, or null when there is none (real mode's own files don't count)</summary>
+    private string? LooseFile(string vpath)
+    {
+        if (RealMode is { } rm) return rm.UserFile(GameRoot, vpath);
+        var f = Path.Combine(GameRoot, vpath.Replace('/', Path.DirectorySeparatorChar));
+        return File.Exists(f) ? f : null;
+    }
+
+    private RealModeManifest? _realMode;
+    private DateTime _realModeStamp;
+    private readonly object _realModeLock = new();
+    /// <summary>What real mode put into the game folder, while it runs</summary>
+    private RealModeManifest? RealMode
+    {
+        get
+        {
+            var stamp = File.GetLastWriteTimeUtc(RealModeManifest.FilePath(GameRoot));   // 1601 when there is none
+            lock (_realModeLock)
+            {
+                if (stamp != _realModeStamp) { _realMode = RealModeManifest.Load(GameRoot); _realModeStamp = stamp; }
+                return _realMode;
+            }
+        }
+    }
 
     /// <summary>REFramework's LooseFileLoader (re2_fw_config.txt) makes the game prefer loose files over paks.</summary>
     public bool LooseFirst
     {
         get
         {
+            if (RealMode is { } rm) return rm.LooseFirst;
             try
             {
                 var cfg = Path.Combine(GameRoot, "re2_fw_config.txt");
@@ -254,10 +278,10 @@ public sealed partial class GameFileSystem : IDisposable
             var vp = PakWith(Murmur3.PathHash(vpath));
             return vp is not null ? new FileLocation(vpath, FileOrigin.Pak, vp.FilePath, vp.LastWriteTimeUtc) : null;
         }
-        var loose = LoosePath(vpath);
-        var pak = LooseFirst && File.Exists(loose) ? null : PakWith(Murmur3.PathHash(vpath));
+        var loose = LooseFile(vpath);
+        var pak = loose is not null && LooseFirst ? null : PakWith(Murmur3.PathHash(vpath));
         if (pak is not null) return new FileLocation(vpath, FileOrigin.Pak, pak.FilePath, pak.LastWriteTimeUtc);
-        if (File.Exists(loose)) return new FileLocation(vpath, FileOrigin.Loose, loose, File.GetLastWriteTimeUtc(loose));
+        if (loose is not null) return new FileLocation(vpath, FileOrigin.Loose, loose, File.GetLastWriteTimeUtc(loose));
         return null;
     }
 
@@ -281,7 +305,7 @@ public sealed partial class GameFileSystem : IDisposable
     public bool IsShadowedLoose(string vpath)
     {
         vpath = PathUtil.Normalize(vpath);
-        return !LooseFirst && File.Exists(LoosePath(vpath)) && PakWith(Murmur3.PathHash(vpath)) is not null;
+        return !LooseFirst && LooseFile(vpath) is not null && PakWith(Murmur3.PathHash(vpath)) is not null;
     }
 
     public bool Exists(string vpath) => Locate(vpath) is not null;
@@ -304,6 +328,7 @@ public sealed partial class GameFileSystem : IDisposable
                     if (f.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
                     {
                         var v = vdir + "/" + Path.GetFileName(f);
+                        if (root == GameRoot && LooseFile(v) is null) continue;   // real mode's own
                         if (!found.Contains(v, StringComparer.OrdinalIgnoreCase)) found.Add(v);
                     }
             }
@@ -338,9 +363,8 @@ public sealed partial class GameFileSystem : IDisposable
                     return pak.Read(entry);
             return null;
         }
-        var loose = LoosePath(vpath);
-        bool hasLoose = File.Exists(loose);
-        if (!(hasLoose && LooseFirst))
+        var loose = LooseFile(vpath);
+        if (!(loose is not null && LooseFirst))
         {
             ulong hash = Murmur3.PathHash(vpath);
             foreach (var pak in _paks)
@@ -351,7 +375,7 @@ public sealed partial class GameFileSystem : IDisposable
                     return pak.Read(entry);
                 }
         }
-        if (hasLoose)
+        if (loose is not null)
         {
             ModFileRead?.Invoke($"{vpath} (loose file)");
             using var fs = new FileStream(loose, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);

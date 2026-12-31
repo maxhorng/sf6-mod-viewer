@@ -9,35 +9,16 @@ using Silk.NET.Windowing;
 
 // --snapshot <out.png> <character> <costume> [yawDegrees] [full|head] [color] [motlistLabel clipIndex frame [warmupFrames]]
 //   Renders one costume offscreen, saves a PNG, and exits (used for automated render checks; no window appears)
-// Single-file builds with IncludeNativeLibrariesForSelfExtract=true extract glfw3.dll and cimgui.dll into
-// NATIVE_DLL_SEARCH_DIRECTORIES (%TEMP%\.net\...); register those directories with Silk.NET's path resolver
-// BEFORE GlfwWindowing checks whether glfw3 is loadable.
-if (AppContext.GetData("NATIVE_DLL_SEARCH_DIRECTORIES") is string nativeSearchDirs
-    && Silk.NET.Core.Loader.PathResolver.Default is Silk.NET.Core.Loader.DefaultPathResolver defaultResolver)
-{
-    var dirs = nativeSearchDirs.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-    defaultResolver.Resolvers.Insert(0, name =>
-    {
-        var file = Path.GetFileName(name);
-        var list = new List<string>(dirs.Length * 2);
-        foreach (var d in dirs)
-        {
-            list.Add(Path.Combine(d, file));
-            if (!file.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
-                list.Add(Path.Combine(d, file + ".dll"));
-        }
-        return list;
-    });
-}
+string[] cli = Environment.GetCommandLineArgs().Skip(1).ToArray();
+SF6Viewer.App.Ui.CrashGuard.Install(onScreen: cli.Length == 0 || !cli[0].StartsWith("--", StringComparison.Ordinal) || cli[0] is "--editor" || cli[0] is "--pet" && !cli.Contains("--test"));
+SF6Viewer.App.Ui.NativeLibs.Load();
 SF6Viewer.App.Ui.Dpi.Init();
 // Single-file builds can't find the GLFW backends by reflection: register them explicitly
 Silk.NET.Windowing.Glfw.GlfwWindowing.RegisterPlatform();
 Silk.NET.Input.Glfw.GlfwInput.RegisterPlatform();
 
-string[] cli = Environment.GetCommandLineArgs().Skip(1).ToArray();
 if (cli.Length > 0 && cli[0].StartsWith("--", StringComparison.Ordinal) && cli[0] is not "--pet" and not "--editor")
     SF6Viewer.App.Ui.DebugConsole.AttachParentForCli();
-SF6Viewer.App.Ui.CrashGuard.Install();
 // SF6_TUNE="knob=value;...": physics knobs for tests (see Skeleton.PhysTune)
 if (Environment.GetEnvironmentVariable("SF6_TUNE") is { } tune) SF6Viewer.App.Rendering.Skeleton.Tune = new SF6Viewer.App.Rendering.Skeleton.PhysTune().With(tune);
 
@@ -144,6 +125,49 @@ if (cli.Length >= 2 && cli[0] == "--physfit")
     var knobs = (Environment.GetEnvironmentVariable("SF6_KNOBS") ?? "DampAdd:0.05:0:0.6,Carry:0.2:0:1,LimitScale:0.2:0.2:1.5,SpringAdd:0.02:0:0.3,GravScale:0.2:0:2,HavokKeep:0.05:0.3:0.99,HavokPull:0.01:0:0.3,HavokMax:15:10:120,ClothKeep:0.05:0.3:0.99")
         .Split(',').Select(k => k.Split(':')).Select(k => (k[0], float.Parse(k[1], System.Globalization.CultureInfo.InvariantCulture), float.Parse(k[2], System.Globalization.CultureInfo.InvariantCulture), float.Parse(k[3], System.Globalization.CultureInfo.InvariantCulture))).ToArray();
     SF6Viewer.App.Rendering.PhysicsCompare.Fit(sets, cli.Length > 2 ? cli[2] : "", knobs, int.Parse(Environment.GetEnvironmentVariable("SF6_ROUNDS") ?? "8"));
+    return;
+}
+
+// --realmode-files <character> <costume>: what real mode would write for a costume (tests; SF6_OVERLAY as for --export)
+if (cli.Length >= 3 && cli[0] == "--realmode-files")
+{
+    var root = SF6Viewer.App.Ui.ViewerSettings.Load().GameRoot;
+    using var vfs = SF6Viewer.Formats.Vfs.GameFileSystem.Open(root, SF6Viewer.Formats.Pak.PakKeys.TryLoad(Path.Combine(AppContext.BaseDirectory, "pak_keys.json")));
+    if (Environment.GetEnvironmentVariable("SF6_OVERLAY") is { } ovl) vfs.SetOverlay(ovl.Split(';'));
+    var sw = System.Diagnostics.Stopwatch.StartNew();
+    var r = SF6Viewer.App.RealMode.RealModeFiles.Collect(vfs, int.Parse(cli[1]), int.Parse(cli[2]), _ => false);
+    foreach (var (path, data) in r.Files.OrderBy(f => f.Key)) Console.WriteLine($"{data.Length,12:N0} {path}{(vfs.Locate(path) is { } l && vfs.IsModFile(l) ? "  [mod]" : "")}");
+    foreach (var (id, list) in r.MotionLists.OrderBy(m => m.Key).Take(12)) Console.WriteLine($"bank {id}: {list}");
+    foreach (var note in r.Notes) Console.WriteLine("note: " + note); foreach (var t in r.MissingTextures) Console.WriteLine("missing: " + t); foreach (var t in r.Outdated) Console.WriteLine("outdated: " + t);
+    Console.WriteLine($"{r.Scene}: {r.Files.Count} files, {r.Files.Values.Sum(d => (long)d.Length):N0} bytes, {r.ModFiles} from mods, {r.MotionLists.Count} motion lists, {sw.ElapsedMilliseconds} ms");
+    return;
+}
+
+// --realmode-show <character> <costume> <color> [motionListLabel clip]: opens real mode as the button does (tests; SF6_OVERLAY as for --export)
+if (cli.Length >= 4 && cli[0] == "--realmode-show")
+{
+    var root = SF6Viewer.App.Ui.ViewerSettings.Load().GameRoot;
+    using var vfs = SF6Viewer.Formats.Vfs.GameFileSystem.Open(root, SF6Viewer.Formats.Pak.PakKeys.TryLoad(Path.Combine(AppContext.BaseDirectory, "pak_keys.json")));
+    if (Environment.GetEnvironmentVariable("SF6_OVERLAY") is { } ovl) vfs.SetOverlay(ovl.Split(';'));
+    int ch = int.Parse(cli[1]), co = int.Parse(cli[2]);
+    string? list = null; int motion = 0; SF6Viewer.Formats.Motion.MotionClip? face = SF6Viewer.Formats.Motion.FacialRig.Load(vfs, ch)?.Match(new() { Name = "STD_LOOP" }, 0).clip;
+    if (cli.Length > 5)
+    {
+        var e = SF6Viewer.Formats.Motion.MotionCatalog.Find(vfs, ch).First(m => m.Label.Contains(cli[4], StringComparison.OrdinalIgnoreCase));
+        var clip = SF6Viewer.Formats.Motion.MotionCatalog.ReadFighterClips(vfs, ch, e)[int.Parse(cli[5])];
+        (list, motion) = (e.Path, clip.MotionId);
+        face = SF6Viewer.Formats.Motion.FacialRig.Load(vfs, ch)?.Match(clip, 0).clip;
+        Console.WriteLine($"{e.Label}: {clip.Name} = {motion}");
+    }
+    var sw = System.Diagnostics.Stopwatch.StartNew();
+    SF6Viewer.App.RealMode.RealModeHost.Show(root, w => SF6Viewer.App.RealMode.RealModeFiles.Collect(vfs, ch, co, w),
+        f => new(f.Scene, ch, co, int.Parse(cli[3]), new(f.BankOf(list), Math.Max(motion, 0), face?.Bank ?? 0, face?.MotionId ?? -1)), s => Console.WriteLine($"{sw.Elapsed.TotalSeconds,5:F1}s {s}"));
+    string last = "";
+    while (sw.Elapsed.TotalSeconds < 150 && last is not ("shown" or "error"))
+    {
+        Thread.Sleep(100);
+        if (SF6Viewer.App.RealMode.RealModeHost.Status(root) is { } st && st.state != last && (sw.Elapsed.TotalSeconds > 1)) { last = st.state; Console.WriteLine($"{sw.Elapsed.TotalSeconds,5:F1}s {st.state} {st.info}"); }
+    }
     return;
 }
 
@@ -363,7 +387,7 @@ var options = WindowOptions.Default with
     IsVisible = !snapshotMode && !uiShot,
     Size = WindowSize(!snapshotMode && !uiShot),
     Title = editorMode ? "SF6 Mod Editor" : "SF6 Mod & Costume Viewer",
-    API = new GraphicsAPI(ContextAPI.OpenGL, ContextProfile.Core, ContextFlags.ForwardCompatible, new APIVersion(3, 3)),
+    API = new GraphicsAPI(ContextAPI.OpenGL, ContextProfile.Core, ContextFlags.ForwardCompatible, Environment.GetEnvironmentVariable("SF6_GUARD_TEST") == "gl" ? new APIVersion(9, 9) : new APIVersion(3, 3)),   // "gl": a driver without it
     Samples = 4,
 };
 
@@ -376,14 +400,17 @@ Vector2? lastMouse = null;
 
 window.Load += () =>
 {
+    SF6Viewer.App.Ui.CrashGuard.Stage("window open");
     if (!snapshotMode && !uiShot) SF6Viewer.App.Ui.WindowIcon.Apply(window);
     gl = window.CreateOpenGL();
+    SF6Viewer.App.Ui.CrashGuard.Stage($"graphics: {gl.GetStringS(StringName.Renderer)}, {gl.GetStringS(StringName.Version)}");
     input = window.CreateInput();
     var uiSettings = SF6Viewer.App.Ui.ViewerSettings.Load();
     SF6Viewer.App.Ui.Loc.Set(uiShot && cli.Length > 2 ? cli[2] : uiSettings.Language);
     imgui = new ImGuiController(gl, window, input, () => SF6Viewer.App.Ui.Theme.Setup(uiSettings.GameRoot, uiSettings.EffectiveUiScale));
     SF6Viewer.App.Ui.ImGuiKeyGuard.Install(imgui, input);   // unknown keys would otherwise close the program
     app = new ViewerApp(gl, editorStart, editorMode: editorMode || (uiShot && cli.Length > 3 && cli[3] is "mod" or "fusion"));
+    if (!snapshotMode && (!uiShot || Environment.GetEnvironmentVariable("SF6_UI_REAL_INSIDE") is not null)) app.WindowHandle = window.Native?.Win32?.Hwnd ?? 0;
     if (uiShot) app.ForceTab = cli.Length > 3 ? cli[3] : "char";
     if (uiShot && Environment.GetEnvironmentVariable("SF6_UI_ERASE") is not null) app.StartEraseModeForTest();
     if (uiShot && Environment.GetEnvironmentVariable("SF6_UI_PAINT") is not null) app.StartPaintModeForTest();
@@ -451,6 +478,7 @@ window.Render += dt =>
         if (cli.Length > 10) app.WarmUpForSnapshot(int.Parse(cli[10]));
         app.FrameForSnapshot(cli.Length > 4 ? float.Parse(cli[4]) : 0f, cli.Length > 5 ? cli[5] : "full");
         if (Environment.GetEnvironmentVariable("SF6_ERASE_BRUSH") is { } eraseSpec) { SF6Viewer.App.Rendering.Snapshot.Capture(gl, 1024, 1024, (w, h) => app.RenderScene(w, h), cli[1] + ".before.png"); app.EraseForSnapshot(eraseSpec, 1024, 1024); }
+        if (Environment.GetEnvironmentVariable("SF6_BODY_SHAPE") is { } shapeSpec) { SF6Viewer.App.Rendering.Snapshot.Capture(gl, 1024, 1024, (w, h) => app.RenderScene(w, h), cli[1] + ".before.png"); app.BodyShapeForSnapshot(shapeSpec); }
         SF6Viewer.App.Rendering.Snapshot.Capture(gl, 1024, 1024, (w, h) => app.RenderScene(w, h), cli[1]);
         if (Environment.GetEnvironmentVariable("SF6_PAINT_BRUSH") is { } paintSpec)
         {
@@ -469,17 +497,20 @@ window.Render += dt =>
     {
         app.Update();
         app.DrawUi();
-        if (app.IsLoading || ++uiFrames < 30) { imgui.Render(); return; }
+        if (app.IsLoading || ++uiFrames < 30 || !app.RealModeForTest()) { imgui.Render(); app.PlaceRealView(); return; }
         SF6Viewer.App.Rendering.Snapshot.Capture(gl, fb.X, fb.Y, (w, h) => { app.RenderScene(w, h); imgui.Render(); }, cli[1]);
         window.Close();
         return;
     }
     app.RenderScene(fb.X, fb.Y);
     app.DrawUi();
+    SF6Viewer.App.Ui.CrashGuard.Started();
     imgui.Render();
+    app.PlaceRealView();
 };
 
 window.FramebufferResize += size => gl.Viewport(size);
+window.Move += _ => app?.PlaceRealView();   // also while the window is being dragged, when nothing is drawn
 
 window.Closing += () =>
 {

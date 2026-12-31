@@ -102,9 +102,13 @@ public sealed class PaintStore
         (_all.GetValueOrDefault(costumeKey) ?? []).Select(kv => (kv.Key, layer: Get(costumeKey, kv.Key, kv.Value.Mesh)))
             .Where(x => x.layer is not null).ToDictionary(x => x.Key, x => x.layer!);
 
+    /// <summary>Counts the changes of this run (real mode follows them)</summary>
+    public int Revision { get; private set; }
+
     /// <summary>Saves the layer (or removes it when <paramref name="layer"/> is null or has no paint).</summary>
     public void Set(string costumeKey, string materialKey, string meshFingerprint, PaintLayer? layer)
     {
+        Revision++;
         if (!_all.TryGetValue(costumeKey, out var mats)) _all[costumeKey] = mats = [];
         string file = FileName(costumeKey, materialKey);
         try

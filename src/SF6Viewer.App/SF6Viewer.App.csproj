@@ -6,12 +6,14 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <Version>1.4.13</Version>
+    <Version>1.5.0</Version>
     <ApplicationIcon>Assets\app.ico</ApplicationIcon>
-    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
   </PropertyGroup>
   <ItemGroup>
     <EmbeddedResource Include="Assets\app_icon.png" LogicalName="SF6Viewer.App.app_icon.png" />
+    <!-- Written out and loaded by Ui/NativeLibs.cs -->
+    <EmbeddedResource Include="Assets\native\*.dll" LogicalName="native/%(Filename)%(Extension)" />
+    <EmbeddedResource Include="Assets\sf6mv_real.lua" LogicalName="sf6mv_real.lua" />
   </ItemGroup>
   <ItemGroup>
     <PackageReference Include="SharpCompress" Version="0.50.12" />
@@ -28,4 +30,10 @@
   <ItemGroup>
     <ProjectReference Include="..\SF6Viewer.Formats\SF6Viewer.Formats.csproj" />
   </ItemGroup>
+  <!-- They are in the program already (above): no second copy for the release to unpack -->
+  <Target Name="NoLooseNatives" AfterTargets="ComputeResolvedFilesToPublishList">
+    <ItemGroup>
+      <ResolvedFileToPublish Remove="@(ResolvedFileToPublish)" Condition="'%(Filename)%(Extension)' == 'glfw3.dll' Or '%(Filename)%(Extension)' == 'cimgui.dll'" />
+    </ItemGroup>
+  </Target>
 </Project>

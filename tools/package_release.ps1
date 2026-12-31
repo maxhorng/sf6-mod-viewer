@@ -18,13 +18,12 @@ $ZipPath    = Join-Path $RepoRoot "release\SF6ModViewer-v$Version-win-x64.zip"
 
 if (Test-Path $PublishDir) { Remove-Item $PublishDir -Recurse -Force }
 
-Write-Host "Publishing single-file self-extracting Release build (v$Version)..."
+Write-Host "Publishing single-file Release build (v$Version)..."
 dotnet publish $Csproj `
     -c Release `
     -r win-x64 `
     --self-contained true `
     -p:PublishSingleFile=true `
-    -p:IncludeNativeLibrariesForSelfExtract=true `
     -p:DebugType=None `
     -p:DebugSymbols=false `
     -o $PublishDir
@@ -67,6 +66,11 @@ lists every motion: play one in a loop, or hold one frame as a fixed pose.
 "Other fighters' moves..." plays another fighter's special moves, supers,
 taunts and win poses on this one.
 
+In-Game View (green button at the bottom left): shows the character in Street Fighter 6's
+own engine, inside the viewer's window. Costume, color, move and edits follow by themselves.
+It needs REFramework, downloaded once after asking (yours is used if you have it). Everything
+it puts in the game folder is removed when the game closes. Close the game before starting it.
+
 Mod Editor (standalone button above Desktop Pet, or Edit tab):
 - Import a mod (.zip, .rar, .7z) or folder without installing it (with part filters for
   Body/Clothes, Hair, Head, and Color presets), or edit a vanilla costume.
@@ -74,6 +78,7 @@ Mod Editor (standalone button above Desktop Pet, or Edit tab):
   for a whole material or for each of its color regions.
 - Erase mode (Edit tab): rub out unwanted parts of the clothes with the mouse.
   "Lock" next to a material keeps the eraser off it.
+- Body shape: bust, waist, hips, thighs, calves, arms and shoulders; the clothes follow.
 - Paint mode (Edit tab): airbrush color onto the clothes or skin.
 - Outfit Fusion (Fusion tab): combine body and clothing meshes from different
   mods, costumes or fighters, with seam-safe inflate, XYZ offset, one-click Auto Anti-Clipping,
@@ -127,6 +132,11 @@ source code: https://github.com/maxhorng/sf6-mod-viewer
 選單裡的「選擇動作／姿勢…」列出所有動作：可以重複播放，或停在一格當成固定姿勢。
 選單裡的「其他角色的招式…」可以讓桌寵做其他角色的必殺技、超必殺技、挑釁和勝利姿勢。
 
+遊戲實機畫面（左下角的綠色按鈕）：在檢視器視窗裡，用快打旋風 6 自己的引擎顯示角色，
+服裝、顏色、動作和你的編輯都會自動跟上。需要 REFramework，第一次會先詢問再自動下載
+（本來就有裝的話會直接使用你的）。關閉遊戲後，放進遊戲資料夾的檔案會全部移除。
+使用前請先關閉遊戲。
+
 模組編輯器（左下獨立「模組編輯器」按鈕，或「編輯」分頁）：
 - 不用安裝就能匯入模組（.zip、.rar、.7z）或資料夾（支援身體／衣服、頭髮、頭部、配色預設分件篩選），
   也可以直接編輯原版服裝。
@@ -134,6 +144,7 @@ source code: https://github.com/maxhorng/sf6-mod-viewer
   可以整個材質一起改，也可以分顏色區域個別改。
 - 擦除模式（「編輯」分頁）：用滑鼠像橡皮擦一樣擦掉不要的衣服部分。
   材質旁的「鎖定」按鈕可以讓它不被擦掉。
+- 身材調整：胸部、腰、臀部、大腿、小腿、手臂和肩膀，衣服會跟著變。
 - 噴槍上色（「編輯」分頁）：用噴槍直接在衣服或皮膚上上色。
 - 服裝融合（「服裝融合」分頁）：將不同模組、服裝或角色的身體與衣服合併，
   支援無縫膨脹、XYZ 位移、一鍵防破圖、自動烘焙配色與保留 chain／Havok 布料物理。

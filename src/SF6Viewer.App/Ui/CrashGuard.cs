@@ -19,14 +19,43 @@ public static class CrashGuard
     public static bool MarkerEnabled { get; set; }
 
     private static string MarkerPath => Path.Combine(AppContext.BaseDirectory, "loading_marker.txt");
-    public static string LogPath => Path.Combine(AppContext.BaseDirectory, "crash_log.txt");
+    public static string LogPath { get; private set; } = Path.Combine(AppContext.BaseDirectory, "crash_log.txt");
+    private static string StartLogPath => Path.Combine(AppContext.BaseDirectory, "startup_log.txt");
+    private static bool _onScreen, _started;
 
     /// <summary>Writes crash_log.txt (and keeps the marker) when the program dies from an unhandled exception.</summary>
-    public static void Install()
+    /// <param name="onScreen">The user started it (not a test run): a failure shows a message</param>
+    public static void Install(bool onScreen)
     {
+        _onScreen = onScreen;
         AppDomain.CurrentDomain.UnhandledException += (_, e) => Report(e.ExceptionObject as Exception);
         TaskScheduler.UnobservedTaskException += (_, e) => e.SetObserved();   // a failed background task is not a crash
     }
+
+    /// <summary>How far the start got: startup_log.txt stays behind only when the first picture never came (a graphics
+    /// driver that takes the program down leaves no other trace)</summary>
+    public static void Stage(string what)
+    {
+        if (_onScreen && !_started)
+            try { File.AppendAllText(StartLogPath, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss} {Updater.CurrentText}, {Environment.OSVersion.VersionString}: {what}{Environment.NewLine}"); } catch (Exception) { }
+    }
+
+    /// <summary>The first picture is on screen</summary>
+    public static void Started()
+    {
+        if (_started) return;
+        _started = true;
+        if (_onScreen) try { File.Delete(StartLogPath); } catch (Exception) { }
+    }
+
+    /// <summary>Why the program couldn't start, in words the user can act on; null for anything else</summary>
+    private static string? StartProblem(Exception? ex) => ex switch
+    {
+        _ when _started => null,
+        NativeLibs.BlockedException => Loc.T("Windows or an antivirus program (360, Tencent, Defender...) doesn't let the program use its own files. Allow SF6ModViewer.exe there, or unzip it into another folder (for example D:\\SF6ModViewer), and start it again."),
+        Silk.NET.GLFW.GlfwException or PlatformNotSupportedException => Loc.T("The graphics driver doesn't offer OpenGL 3.3. Install the newest driver from NVIDIA, AMD or Intel and restart the PC. (It also doesn't work over some remote desktop connections.)"),
+        _ => null,
+    };
 
     /// <summary>Mod files of the costume on screen, for messages (copy)</summary>
     public static List<string> ModFiles { get { lock (Lock) return [.. _modFiles]; } }
@@ -103,21 +132,30 @@ public static class CrashGuard
         foreach (var f in files) sb.AppendLine("  " + f);
         sb.AppendLine();
         sb.AppendLine(ex?.ToString() ?? "(no exception details)");
-        try { File.WriteAllText(LogPath, sb.ToString()); } catch (Exception) { }
+        try { File.WriteAllText(LogPath, sb.ToString()); }
+        catch (Exception)
+        {
+            // The program's folder can't be written to
+            LogPath = Path.Combine(Path.GetTempPath(), "sf6modviewer_crash_log.txt");
+            try { File.WriteAllText(LogPath, sb.ToString()); } catch (Exception) { }
+        }
 
         // The next start warns about this costume even when the crash came after loading
         lock (Lock)
         {
             if (MarkerEnabled && what.Length > 0) { _active = true; WriteMarker(); }
         }
-        if (MarkerEnabled && Environment.GetEnvironmentVariable("SF6_GUARD_TEST") is null)   // no message box in tests
-            try
-            {
-                System.Windows.Forms.MessageBox.Show(
-                    Loc.F("The viewer has to close: {0}\n\nShowing: {1}\n{2}\n\nDetails were saved to {3}", ex?.Message ?? "?", what.Length > 0 ? what : "-",
-                        files.Length > 0 ? Loc.T("Mod files in this costume:") + "\n" + string.Join("\n", files.Take(10)) : "", LogPath),
-                    "SF6 Mod & Costume Viewer", System.Windows.Forms.MessageBoxButtons.OK, System.Windows.Forms.MessageBoxIcon.Error);
-            }
-            catch (Exception) { }
+        if (!_onScreen) return;
+        try { if (!_started) Loc.Set(ViewerSettings.Load().Language); } catch (Exception) { }
+        var text = StartProblem(ex) is { } problem
+            ? Loc.T("The viewer could not start.") + "\n\n" + problem + "\n\n" + Loc.F("Details were saved to {0}", LogPath)
+            : Loc.F("The viewer has to close: {0}\n\nShowing: {1}\n{2}\n\nDetails were saved to {3}", ex?.Message ?? "?", what.Length > 0 ? what : "-",
+                files.Length > 0 ? Loc.T("Mod files in this costume:") + "\n" + string.Join("\n", files.Take(10)) : "", LogPath);
+        if (Environment.GetEnvironmentVariable("SF6_GUARD_TEST") is not null) { try { File.AppendAllText(LogPath, "\nMessage: " + text); } catch (Exception) { } return; }   // no message box in tests
+        const uint error = 0x10, foreground = 0x10000, topmost = 0x40000;
+        MessageBoxW(0, text, "SF6 Mod & Costume Viewer", error | foreground | topmost);
     }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)]
+    private static extern int MessageBoxW(nint owner, string text, string caption, uint type);
 }

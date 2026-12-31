@@ -78,7 +78,7 @@ public sealed partial class ViewerApp
         if (_scrollToRepair || Environment.GetEnvironmentVariable("SF6_UI_REPAIR") is not null) { ImGui.SetScrollHereY(0); _scrollToRepair = false; }   // the hint bubble's "Show me"; tests (--uishot tools)
         if (ImGui.IsItemVisible() && Environment.GetEnvironmentVariable("SF6_UI_REPAIR") is null) CloseRepairHint();   // seen: the bubble isn't needed any more
         ImGui.PushTextWrapPos(0);
-        ImGui.TextColored(Theme.TextDim, Loc.T("Fixes two things that make a mod black-screen or break in game: scene / user / prefab files made before an SF6 update (their class versions no longer match the game), and meshes rebuilt by Outfit Fusion in an older version of this viewer with the costume's Havok cloth still on. This checks a mod and, if it needs it, makes a repaired copy named \"(fixed)\" (folder and zip for Fluffy) in the export folder. The mod you pick is not changed."));
+        ImGui.TextColored(Theme.TextDim, Loc.T("Fixes three things that make a mod black-screen or break in game: scene / user / prefab files made before an SF6 update (their class versions no longer match the game), and meshes rebuilt by Outfit Fusion in an older version of this viewer with the costume's Havok cloth still on, and materials that use textures neither the mod nor the game has (the game then loads forever). This checks a mod and, if it needs it, makes a repaired copy named \"(fixed)\" (folder and zip for Fluffy) in the export folder. The mod you pick is not changed."));
         ImGui.PopTextWrapPos();
 
         bool busy = _repairPick is not null || _repairTask is not null;

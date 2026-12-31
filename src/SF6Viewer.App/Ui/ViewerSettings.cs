@@ -59,6 +59,10 @@ public sealed class ViewerSettings
     public string SkippedVersion { get; set; } = "";
     /// <summary>The bubble that points at the Tools tab's mod repair was closed (or the repair section was seen)</summary>
     public bool RepairHintSeen { get; set; }
+    /// <summary>Real mode: the game's picture goes into the viewer's 3D view (off: a window of its own)</summary>
+    public bool RealModeInside { get; set; } = true;
+    /// <summary>Real mode starts by itself with the viewer</summary>
+    public bool RealModeAutoStart { get; set; }
 
     private static string FilePath => Path.Combine(AppContext.BaseDirectory, "viewer_settings.json");
 

@@ -39,6 +39,25 @@ public static class MotionCatalog
                    .ThenBy(e => e.Label, StringComparer.Ordinal).ToList();
     }
 
+    /// <summary>Bank number → motion list of a .motbank.3</summary>
+    public static List<(uint id, string list)> ReadBank(byte[] d)
+    {
+        var r = new List<(uint, string)>();
+        if (d.Length < 0x34 || !d.AsSpan(4, 4).SequenceEqual("mbnk"u8)) return r;
+        long table = BitConverter.ToInt64(d, 0x10);
+        int count = BitConverter.ToInt32(d, 0x28);
+        for (int i = 0; i < count && table > 0 && table + i * 24L + 24 <= d.Length; i++)
+        {
+            int at = (int)table + i * 24;
+            long s = BitConverter.ToInt64(d, at);
+            if (s <= 0 || s >= d.Length) continue;
+            int e = (int)s;
+            while (e + 1 < d.Length && (d[e] | d[e + 1]) != 0) e += 2;
+            r.Add((BitConverter.ToUInt32(d, at + 8), System.Text.Encoding.Unicode.GetString(d, (int)s, e - (int)s)));
+        }
+        return r;
+    }
+
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<GameFileSystem, Dictionary<int, HashSet<uint>?>> BodyCache = new();
 
     /// <summary>The bones the fighter's own motions move: every bone of its idle motion list (null when it has none)</summary>

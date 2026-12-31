@@ -164,7 +164,8 @@ public static class EraseBrush
         bool weights = skin is not null && m.BoneIndices is not null && m.BoneWeights is not null;
         Parallel.For(0, n, v =>
         {
-            var p = new Vector3(m.Positions[v * 3], m.Positions[v * 3 + 1], m.Positions[v * 3 + 2]);
+            var pos = part.Positions;
+            var p = new Vector3(pos[v * 3], pos[v * 3 + 1], pos[v * 3 + 2]);
             if (weights)
             {
                 Vector3 s = Vector3.Zero; float ws = 0;

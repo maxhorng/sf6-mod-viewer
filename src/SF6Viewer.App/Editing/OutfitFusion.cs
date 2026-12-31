@@ -601,6 +601,7 @@ public static class OutfitFusion
         DisableHavokCloth(baseVfs, sourceBVfs, character, costume, sourceA, sourceB, mergedMesh, memoryFiles, warnings);
         memoryFiles[sourceA.MeshPath] = MeshWriter.Write(mergedMesh);
         memoryFiles[sourceA.MdfPath] = Mdf2Writer.Write(mergedMdfMats);
+        AddSourceBToPresets(baseVfs, sourceBVfs, character, costume, effectiveExportSlot, sourceA, sourceB, sourceBColor, included, aPreset, bPreset, memoryFiles);
         if (borrowedPrefix is not null)
         {
             string ownPrefix = $"esf{character:000}/{costume:000}/{sourceA.PartNumber:00}/esf{character:000}_{costume:000}_{sourceA.PartNumber:00}";
@@ -886,6 +887,47 @@ public static class OutfitFusion
     /// is switched off in the part's havok.user (the cloth file it names is shipped too, so the reference still
     /// resolves) and the pieces only the cloth moved follow the body next to them (see <see cref="HavokClothFix"/>).
     /// </summary>
+    /// <summary>
+    /// Pieces from Source B get their own entries in this costume's color presets (cmd_NNN), copied from Source B's preset of
+    /// the same color number, so each color number colors them as Source B's costume does and "Color N only" can edit them.
+    /// Without this only Source A's materials are in the presets, and B's pieces keep one baked color in every color number.
+    /// Only when the export stays in this costume's slot (a slot-locked export keeps the target slot's own presets).
+    /// </summary>
+    private static void AddSourceBToPresets(GameFileSystem baseVfs, GameFileSystem sourceBVfs, int character, int costume, int exportSlot,
+        FusionSourcePart sourceA, FusionSourcePart sourceB, int sourceBColor, List<FusionEntry> included,
+        CostumeColorPreset? aPreset, CostumeColorPreset? bPreset, Dictionary<string, byte[]> memoryFiles)
+    {
+        if (exportSlot != costume || bPreset is null) return;
+        int partType = CostumeColorPreset.PartTypeFor(sourceA.PartNumber);
+        if (partType < 0) return;
+        // The cluster Source B's preset colors each piece with (a render variant "_NonPDO" takes its base material's)
+        string? ClusterOf(string name)
+        {
+            foreach (var n in new[] { name }.Concat(new[] { "_NonPDO", "_ALP", "_Alpha", "_PDO" }
+                         .Where(sfx => name.EndsWith(sfx, StringComparison.OrdinalIgnoreCase) && name.Length > sfx.Length).Select(sfx => name[..^sfx.Length])))
+                if (bPreset.Clusters.Any(c => c.Material.Equals(n, StringComparison.OrdinalIgnoreCase))) return n;
+            return null;
+        }
+        var wanted = new List<(string Out, string Src)>();
+        foreach (var e in included.Where(x => x.IsSecondary))
+        {
+            if (aPreset?.Clusters.Any(c => c.PartType == partType && c.Material.Equals(e.OutputName, StringComparison.OrdinalIgnoreCase)) == true) continue;
+            if (ClusterOf(e.SourceName) is { } src) wanted.Add((e.OutputName, src));
+        }
+        if (wanted.Count == 0) return;
+        byte[]? fallback = sourceBVfs.ReadFile(CostumeColorPreset.PresetPath(sourceB.Character, sourceB.Costume, sourceBColor))
+                           ?? sourceBVfs.ReadFile(CostumeColorPreset.PresetPath(sourceB.Character, sourceB.Costume, 1));
+        foreach (int n in CostumeColorPreset.Available(baseVfs, character, costume))
+        {
+            string path = CostumeColorPreset.PresetPath(character, costume, n);
+            if (baseVfs.ReadFile(path) is not { } target) continue;
+            var source = sourceBVfs.ReadFile(CostumeColorPreset.PresetPath(sourceB.Character, sourceB.Costume, n)) ?? fallback;
+            if (source is null) continue;
+            if (CostumeColorPreset.AddClusters(target, wanted.Select(w => new CostumeColorPreset.ClusterCopy(partType, w.Out, source, w.Src)).ToList()) is { } patched)
+                memoryFiles[path] = patched;
+        }
+    }
+
     private static void DisableHavokCloth(GameFileSystem baseVfs, GameFileSystem sourceBVfs, int character, int costume,
         FusionSourcePart sourceA, FusionSourcePart sourceB, MeshData merged, Dictionary<string, byte[]> memoryFiles, List<string> warnings)
     {

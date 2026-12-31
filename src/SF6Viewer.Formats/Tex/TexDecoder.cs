@@ -34,14 +34,20 @@ public static class TexDecoder
             _ => throw new NotSupportedException($"CPU decode for {tex.Format} is not implemented"),
         };
 
-        var decoder = new BcDecoder();
-        ColorRgba32[] pixels = decoder.DecodeRaw(data, m.Width, m.Height, bcFormat);
-        var rgba = new byte[pixels.Length * 4];
-        for (int i = 0; i < pixels.Length; i++)
+        // In strips of 64 rows on all cores (blocks are independent)
+        var rgba = new byte[m.Width * m.Height * 4];
+        int rowBytes = (m.Width + 3) / 4 * (bcFormat is CompressionFormat.Bc1WithAlpha or CompressionFormat.Bc4 ? 8 : 16), blockRows = (m.Height + 3) / 4;
+        Parallel.For(0, (blockRows + 15) / 16, s =>
         {
-            var p = pixels[i];
-            rgba[i * 4] = p.r; rgba[i * 4 + 1] = p.g; rgba[i * 4 + 2] = p.b; rgba[i * 4 + 3] = p.a;
-        }
+            int first = s * 16, rows = Math.Min(16, blockRows - first), top = first * 4, height = Math.Min(rows * 4, m.Height - top);
+            var decoder = new BcDecoder { Options = { IsParallel = false } };
+            var pixels = decoder.DecodeRaw(data.AsSpan(first * rowBytes, rows * rowBytes).ToArray(), m.Width, height, bcFormat);
+            for (int i = 0, o = top * m.Width * 4; i < pixels.Length; i++, o += 4)
+            {
+                var p = pixels[i];
+                rgba[o] = p.r; rgba[o + 1] = p.g; rgba[o + 2] = p.b; rgba[o + 3] = p.a;
+            }
+        });
 
         // BC5 is usually a tangent-space normal map (RG only): rebuild Z so the preview looks right.
         if (tex.Format is DxgiFormat.BC5_UNORM)

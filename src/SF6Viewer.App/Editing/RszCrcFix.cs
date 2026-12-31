@@ -14,7 +14,9 @@ namespace SF6Viewer.App.Editing;
 public sealed class RszCrcFix(GameFileSystem game)
 {
     public static readonly Regex RszPath = new(@"\.(scn\.20|user\.2|pfb\.\d+)$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
-    private static readonly Regex SlotRx = new(@"(esf\d{3})/(\d{3})/|(esf\d{3})_(\d{3})_|(esf\d{3})v(\d{2})", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+    private static readonly Regex SlotRx = new(@"(esf\d{3})/(\d{3})/|(esf\d{3})_(\d{3})_|(esf\d{3})[vw](\d{2})", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+
+    public GameFileSystem Game => game;
 
     private readonly Dictionary<uint, uint> _current = [];
     private readonly Dictionary<string, (uint[] Types, int Length)?> _read = new(StringComparer.OrdinalIgnoreCase);
@@ -60,14 +62,17 @@ public sealed class RszCrcFix(GameFileSystem game)
     }
 
     /// <summary>The game's own copies of a file: the same path, and the same file in every slot of the fighter (a
-    /// slot-moved mod's file has its counterpart in another slot); once, every fighter's costume scenes for the CRCs</summary>
+    /// slot-moved mod's file has its counterpart in another slot, a costume's own prefab esf###w## in the fighter's esf###v00); once, every fighter's costume scenes for the CRCs</summary>
     private List<(uint[] Types, int Length)> LearnFor(string natives)
     {
         if (!_seeded)
         {
             _seeded = true;
             for (int ch = 1; ch <= 60; ch++)
+            {
+                Learn($"natives/stm/product/charparam/esf/esf{ch:000}/prefab/esf{ch:000}v00.pfb.17");
                 for (int v = 0; v <= 12; v++) Learn($"natives/stm/product/charparam/esf/esf{ch:000}/esf{ch:000}v{v:00}.scn.20");
+            }
         }
         string rel = natives.ToLowerInvariant();
         var forms = new List<string> { rel };

@@ -351,6 +351,7 @@ public sealed partial class ViewerApp
         // Erased triangles: the changed meshes go over the fused files as one memory view
         var eraseLog = new List<string>();
         var erased = ErasedMeshFiles(vfs, eraseLog);
+        AddBodyShapedMeshFiles(vfs, erased, eraseLog);
         if (erased.Count > 0 && _vfs is not null)
         {
             var files = new Dictionary<string, byte[]>(_fusionMemory ?? [], StringComparer.OrdinalIgnoreCase);

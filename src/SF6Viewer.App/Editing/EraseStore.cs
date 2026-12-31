@@ -45,6 +45,8 @@ public sealed class EraseStore
     private static string FilePath => Environment.GetEnvironmentVariable("SF6_ERASE_FILE") ?? Path.Combine(AppContext.BaseDirectory, "erase_edits.json");   // env: tests
     private Dictionary<string, Dictionary<string, PartErase>> _all = [];
     private bool _dirty;
+    /// <summary>Counts the changes of this run (real mode follows them)</summary>
+    public int Revision { get; private set; }
 
     public static EraseStore Load()
     {
@@ -103,6 +105,7 @@ public sealed class EraseStore
         }
         if (parts.Count == 0) _all.Remove(costumeKey);
         _dirty = true;
+        Revision++;
     }
 
     /// <summary>Another build of the costume (its fingerprint changed): it gets the erased triangles of the build before,

@@ -15,6 +15,12 @@ public sealed class GpuPart
     public MeshData Mesh = null!;
     /// <summary>Triangles removed in Erase mode (LOD0 triangle numbers): drawn as zero-area triangles.</summary>
     public HashSet<int> Erased = [];
+    /// <summary>Body shape (Edit tab): the moved bind-pose positions drawn instead of <see cref="MeshData.Positions"/>, or null</summary>
+    public float[]? ShapedPositions;
+    /// <summary>The bind-pose positions drawn now</summary>
+    public float[] Positions => ShapedPositions ?? Mesh.Positions;
+    /// <summary>Vertices in the vertex buffer (the ones LOD0 uses)</summary>
+    public int UploadedVertices;
     public bool Visible = true;
     public uint Vao, Vbo, Ebo;
     public int Triangles;
@@ -531,18 +537,13 @@ public sealed unsafe class ModelRenderer : IDisposable
         }
     }
 
-    private GpuPart Build(CpuPart part, bool visible, int[] boneMap)
+    private static float[] VertexData(MeshData m, int n, float[] pos)
     {
-        var m = part.Mesh;
-        // Upload only the vertices LOD0 uses (lower LODs follow in the same buffer)
-        uint maxIndex = m.Indices.Length > 0 ? m.Indices.Max() : 0;
-        int n = (int)Math.Min(maxIndex + 1, (uint)m.VertexCount);
-
         var verts = new float[n * FloatsPerVertex];
         for (int v = 0; v < n; v++)
         {
             int o = v * FloatsPerVertex;
-            verts[o] = m.Positions[v * 3]; verts[o + 1] = m.Positions[v * 3 + 1]; verts[o + 2] = m.Positions[v * 3 + 2];
+            verts[o] = pos[v * 3]; verts[o + 1] = pos[v * 3 + 1]; verts[o + 2] = pos[v * 3 + 2];
             verts[o + 3] = m.Normals[v * 3]; verts[o + 4] = m.Normals[v * 3 + 1]; verts[o + 5] = m.Normals[v * 3 + 2];
             verts[o + 6] = m.Tangents[v * 4]; verts[o + 7] = m.Tangents[v * 4 + 1]; verts[o + 8] = m.Tangents[v * 4 + 2]; verts[o + 9] = m.Tangents[v * 4 + 3];
             verts[o + 10] = m.Uv0[v * 2]; verts[o + 11] = m.Uv0[v * 2 + 1];
@@ -555,6 +556,26 @@ public sealed unsafe class ModelRenderer : IDisposable
                     verts[o + 18 + k] = m.BoneWeights[v * 6 + k];
                 }
         }
+        return verts;
+    }
+
+    /// <summary>Uploads the part's vertices again with <see cref="GpuPart.ShapedPositions"/> (or its own positions).</summary>
+    public void UploadPositions(GpuPart part)
+    {
+        var verts = VertexData(part.Mesh, part.UploadedVertices, part.Positions);
+        _gl.BindBuffer(BufferTargetARB.ArrayBuffer, part.Vbo);
+        fixed (float* p = verts) _gl.BufferSubData(BufferTargetARB.ArrayBuffer, 0, (nuint)(verts.Length * 4), p);
+        _gl.BindBuffer(BufferTargetARB.ArrayBuffer, 0);
+    }
+
+    private GpuPart Build(CpuPart part, bool visible, int[] boneMap)
+    {
+        var m = part.Mesh;
+        // Upload only the vertices LOD0 uses (lower LODs follow in the same buffer)
+        uint maxIndex = m.Indices.Length > 0 ? m.Indices.Max() : 0;
+        int n = (int)Math.Min(maxIndex + 1, (uint)m.VertexCount);
+
+        var verts = VertexData(m, n, m.Positions);
 
         // Palette slot j = weighted bone j; vertices index these slots
         var palette = Array.Empty<(int, Matrix4x4)>();
@@ -570,6 +591,7 @@ public sealed unsafe class ModelRenderer : IDisposable
             Visible = visible,
             Triangles = m.Indices.Length / 3,
             Palette = palette,
+            UploadedVertices = n,
             Draws = m.SubMeshes.Select(s => (s.IndexStart, s.IndexCount,
                 part.Materials.ElementAtOrDefault(s.MaterialIndex) ?? new CpuMaterial("?", null, null, null, true, false, 0.5f), s.Group)).ToList(),
         };

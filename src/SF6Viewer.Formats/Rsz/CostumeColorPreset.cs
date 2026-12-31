@@ -121,6 +121,78 @@ public sealed class CostumeColorPreset
         return outData;
     }
 
+    /// <summary>A material to add to a preset: a copy of <paramref name="SourceName"/>'s colors from another preset file
+    /// (another costume's same color number), named <paramref name="NewName"/>, under part kind <paramref name="PartType"/>.</summary>
+    public sealed record ClusterCopy(int PartType, string NewName, byte[] SourcePreset, string SourceName);
+
+    /// <summary>
+    /// The preset file with more materials in it (each with its 8 color slots copied from another preset), so pieces fused
+    /// in from another costume get their own colors per color number. Null when the file can't be rewritten.
+    /// </summary>
+    public static byte[]? AddClusters(byte[] target, IReadOnlyList<ClusterCopy> adds)
+    {
+        if (adds.Count == 0) return (byte[])target.Clone();
+        try
+        {
+            int rsz = (int)System.Buffers.Binary.BinaryPrimitives.ReadInt64LittleEndian(target.AsSpan(32));
+            var tf = RszFile.ReadUser(target, Schema.Value);
+            var crcOf = new Dictionary<uint, uint>();
+            foreach (var i in tf.Instances) if (i is not null) crcOf.TryAdd(i.Hash, i.Crc);   // the target's (current) class versions win
+            var parts = tf[tf.Roots[0]].Get<List<object?>>("Parts");
+            var sources = new Dictionary<byte[], RszFile>(ReferenceEqualityComparer.Instance);
+            int added = 0;
+            foreach (var a in adds)
+            {
+                if (!sources.TryGetValue(a.SourcePreset, out var sf)) sources[a.SourcePreset] = sf = RszFile.ReadUser(a.SourcePreset, Schema.Value);
+                // The source cluster: same part kind first, else by name in any part
+                (int part, int cluster) src = (0, 0);
+                foreach (bool samePart in new[] { true, false })
+                {
+                    foreach (int pi in sf[sf.Roots[0]].Get<List<object?>>("Parts").Cast<int>())
+                    {
+                        if (samePart && sf[pi].Get<int>("Type") != a.PartType) continue;
+                        foreach (int ci in sf[pi].Get<List<object?>>("Clusters").Cast<int>())
+                            if (sf[ci].Get<string>("Name").Equals(a.SourceName, StringComparison.OrdinalIgnoreCase)) { src = (pi, ci); break; }
+                        if (src.cluster != 0) break;
+                    }
+                    if (src.cluster != 0) break;
+                }
+                if (src.cluster == 0) continue;
+                int copy = CopyTree(sf, src.cluster, tf, crcOf, false);
+                tf[copy].Values["Name"] = a.NewName;
+                int md = parts.Cast<int>().FirstOrDefault(pi => tf[pi].Get<int>("Type") == a.PartType);
+                if (md == 0) { md = CopyTree(sf, src.part, tf, crcOf, true); parts.Add(md); }
+                tf[md].Get<List<object?>>("Clusters").Add(copy);
+                added++;
+            }
+            if (added == 0) return (byte[])target.Clone();
+            return tf.Write(target, rsz, reorder: true);
+        }
+        catch (Exception) { return null; }
+    }
+
+    /// <summary>Copies an instance and everything it references from one RSZ file to the end of another; returns its new index</summary>
+    private static int CopyTree(RszFile from, int index, RszFile to, Dictionary<uint, uint> crcOf, bool emptyClusters)
+    {
+        var src = from[index];
+        var copy = new RszInstance(src.Type) { Hash = src.Hash, Crc = crcOf.TryGetValue(src.Hash, out var c) ? c : src.Crc };
+        foreach (var f in src.Type.Fields)
+        {
+            var v = src.Values[f.Name];
+            if (f.Array)
+            {
+                var list = new List<object?>();
+                if (!(emptyClusters && f.Name == "Clusters"))
+                    foreach (var e in (List<object?>)v!)
+                        list.Add(f.Type == "Object" && e is int ei && ei > 0 ? CopyTree(from, ei, to, crcOf, false) : e);
+                copy.Values[f.Name] = list;
+            }
+            else copy.Values[f.Name] = f.Type == "Object" && v is int oi && oi > 0 ? CopyTree(from, oi, to, crcOf, false) : v;
+        }
+        to.Instances.Add(copy);
+        return to.Instances.Count - 1;
+    }
+
     private static byte ToByte(float v) => (byte)Math.Clamp(MathF.Round(v * 255), 0, 255);
 
     /// <summary>Material (cluster) names the preset colors for a part number; empty when it has none for that part.</summary>
